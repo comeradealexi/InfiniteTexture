@@ -20,8 +20,8 @@ add_executable(InfiniteTexture
     src/Helpers.h
     src/TextureBake.cpp
     src/TextureBake.h
-    src/Repetition.cpp
-    src/Repetition.h
+    src/Metrics.cpp
+    src/Metrics.h
     shaders/ShaderShared.h
     shaders/Ground.hlsl
     shaders/Resolve.hlsl

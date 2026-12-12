@@ -464,56 +464,137 @@ float LutLookup(const float* lutLevel, int channel, float g)
     return Lerpf(lutLevel[i0 * 4 + channel], lutLevel[i1 * 4 + channel], f - float(i0));
 }
 
-// Re-synthesises the texture as 16 Wang tiles (2 colours per edge) packed 4x4 so that the packing itself tiles
-// (Wei 2004, "Tile-based texture mapping on graphics hardware"). Edge colour sequence along both axes is 0,0,1,1,
-// so every (west,east) and (north,south) colour pair occurs exactly once, cyclically.
+// A 4x4 binary torus in which every 2x2 window is different. A window holds the four corner colours of one tile, so
+// the 16 windows are exactly the 16 corner-colour combinations, and neighbouring tiles in the atlas share their
+// corners: the atlas itself tiles (the corner-tile version of Wei 2004). Found by brute force over 2^16 grids.
+bool FindCornerTorus(uint32_t& bits)
+{
+    auto at = [](uint32_t b, int x, int y) { return (b >> ((y & 3) * 4 + (x & 3))) & 1u; };
+    for (bits = 0; bits < 65536u; ++bits)
+    {
+        uint32_t seen = 0;
+        bool ok = true;
+        for (int y = 0; y < 4 && ok; ++y)
+            for (int x = 0; x < 4 && ok; ++x)
+            {
+                const uint32_t code = at(bits, x, y) | at(bits, x + 1, y) << 1 | at(bits, x, y + 1) << 2 |
+                                      at(bits, x + 1, y + 1) << 3;
+                ok = (seen & (1u << code)) == 0;
+                seen |= 1u << code;
+            }
+        if (ok)
+            return true;
+    }
+    return false;
+}
+
+// Re-synthesises the texture as 16 Wang *corner* tiles (Lagae & Dutre 2006): every tile corner has one of two
+// colours, and a tile is chosen by its four corner colours. Compared with edge-coloured Wang tiles this avoids
+// mismatches where four tiles meet, and an edge's content depends on BOTH its corner colours, so two edges only
+// share content one time in four instead of one time in two. Less shared content means a weaker lattice.
 //
-// Each tile is assembled from five source regions: one per edge plus its own interior. Pixels near an edge come
-// from the region owned by that edge's colour, addressed so that two tiles sharing an edge colour read source
-// pixels that continue straight across the edge: they match. The interior region is unique per tile, so the 16
-// tiles really are different. The regions are merged with the same priority-weighted, variance-preserving blend
-// as the shader's hex tiling, so the internal seams follow stone outlines rather than straight lines.
+// Each pixel blends nine source regions of the original texture:
+//   - 4 corner regions, one per corner colour, shared by the four tiles around a lattice vertex;
+//   - 4 edge regions, chosen by the colours of the edge's two corners, shared by the two tiles along that edge;
+//   - 1 interior region, unique to the tile.
+// Shared regions are addressed so that neighbouring tiles read source pixels that continue across the border.
+// On every border, the weight of each source that is NOT shared across it is forced to zero, so the tiles match
+// exactly. The regions are merged with a priority-weighted, variance-preserving blend (as in the shader), plus a
+// little noise, so the transitions follow stone outlines instead of straight lines.
 // Works in Gaussian space; decorrelated colour for the result comes from the original mip-0 LUT.
-void BuildWangAtlas(std::vector<float>& stored, std::vector<float>& dec, uint32_t size, const float* lut0,
-                    uint32_t seed)
+void BuildWangAtlas(std::vector<float>& stored, std::vector<float>& dec, uint32_t size, uint32_t level,
+                    const float* lut, uint32_t seed, uint32_t tileForCorners[16])
 {
     const int S = int(size);
     const int N = int(BakedTexture::kWangTilesPerSide);
     const int T = S / N;
-    static const int kSeq[4] = {0, 0, 1, 1};
 
-    // Source origins: 2 colours for horizontal edges, 2 for vertical edges, then one interior per tile.
-    const int kSources = 4 + N * N;
+    uint32_t torus = 0;
+    FindCornerTorus(torus); // always exists for 4x4
+    auto corner = [&](int x, int y) { return int((torus >> (Wrap(y, N) * N + Wrap(x, N))) & 1u); };
+    for (int r = 0; r < N; ++r)
+        for (int c = 0; c < N; ++c)
+        {
+            const int code = corner(c, r) | corner(c + 1, r) << 1 | corner(c, r + 1) << 2 | corner(c + 1, r + 1) << 3;
+            tileForCorners[code] = uint32_t(r * N + c);
+        }
+
+    // Source origins: 2 corner colours, 4 horizontal-edge colour pairs, 4 vertical-edge pairs, one per interior.
+    enum { kCorner = 0, kHorizontal = 2, kVertical = 6, kInterior = 10 };
+    const int kSources = kInterior + N * N;
     std::vector<int> ox(kSources), oy(kSources);
     for (int i = 0; i < kSources; ++i)
     {
-        ox[size_t(i)] = int(Rand01(Hash(seed * 977u + uint32_t(i) * 2u)) * S);
-        oy[size_t(i)] = int(Rand01(Hash(seed * 977u + uint32_t(i) * 2u + 1u)) * S);
+        // Chosen at full resolution so that every mip level uses the same source regions.
+        ox[size_t(i)] = int(Rand01(Hash(seed * 977u + uint32_t(i) * 2u)) * float(S << level)) >> level;
+        oy[size_t(i)] = int(Rand01(Hash(seed * 977u + uint32_t(i) * 2u + 1u)) * float(S << level)) >> level;
     }
-    const int* ohx = ox.data();      // horizontal edges (north/south): colours 0,1 -> origins 0,1
-    const int* ohy = oy.data();
-    const int* ovx = ox.data() + 2;  // vertical edges (west/east): colours 0,1 -> origins 2,3
-    const int* ovy = oy.data() + 2;
 
-    // Edges own roughly the outer eighth of a tile (where they must match); the unique interior wins further in.
-    const double edgeBand = 0.12 * T;
+    // Shared regions are kept small, so most of each tile is its own. They are at least 4 texels wide at every mip
+    // level: any narrower and the content no longer continues across the border at that resolution, and distant
+    // tiles show seams (measured with the seam score).
+    const double minPx = 4.0;
+    const double band = std::max(0.12 * T, minPx);    // how far the shared edge regions reach into a tile
+    const double cornerR = std::max(0.10 * T, minPx); // radius of the shared corner regions
+    const double priority = 4.0;                      // how strongly high-alpha features win the blend
+    const double noiseAmt = 10.0;                     // how irregular the region outlines are
+    auto fade = [](double d, double width) { return double(Smoothstep(0.0f, float(width), float(d))); };
+    auto falloff = [&](double d, double width) { return 1.0 - fade(d, width); };
+
+    // Pixels are grouped by their distance to the nearest border and to the nearest corner: the blend weights
+    // depend on nothing else. The last edge-distance row is the middle of the tile, where only the interior
+    // source contributes.
+    const double binStep = std::max(1.0, band / 8.0);
+    const int edgeBins = int(std::ceil(band / binStep)) + 1;
+    const int cornerBins = int(std::ceil((cornerR + band) / binStep)) + 1;
+    std::vector<int> group(size_t(S) * S);
+
     std::vector<float> outS(size_t(S) * S * 4), outD(size_t(S) * S * 3);
     ParallelRows(uint32_t(S), [&](uint32_t y) {
         for (int x = 0; x < S; ++x)
         {
             const int tr = int(y) / T, tc = x / T, ly = int(y) % T, lx = x % T;
-            const int cn = kSeq[tr], cs = kSeq[(tr + 1) % 4], cw = kSeq[tc], ce = kSeq[(tc + 1) % 4];
-            const int tile = 4 + tr * N + tc;
-            const int px[5] = {ohx[cn] + lx, ohx[cs] + lx, ovx[cw] + lx, ovx[ce] + lx - T, ox[size_t(tile)] + lx};
-            const int py[5] = {ohy[cn] + ly, ohy[cs] + ly - T, ovy[cw] + ly, ovy[ce] + ly, oy[size_t(tile)] + ly};
-            const double d[5] = {ly + 0.5, T - ly - 0.5, lx + 0.5, T - lx - 0.5, edgeBand};
+            const int nw = corner(tc, tr), ne = corner(tc + 1, tr), sw = corner(tc, tr + 1), se = corner(tc + 1, tr + 1);
+            const int src[9] = {kCorner + nw,         kCorner + ne,         kCorner + sw,
+                                kCorner + se,         kHorizontal + nw * 2 + ne, kHorizontal + sw * 2 + se,
+                                kVertical + nw * 2 + sw, kVertical + ne * 2 + se, kInterior + tr * N + tc};
+            // Offset of the pixel from the point each source is anchored to (corner, edge or tile origin).
+            const int offX[9] = {lx, lx - T, lx, lx - T, lx, lx, lx, lx - T, lx};
+            const int offY[9] = {ly, ly, ly - T, ly - T, ly, ly - T, ly, ly, ly};
 
-            double w[5], sum = 0.0;
-            size_t idx[5];
-            for (int k = 0; k < 5; ++k)
+            // Distances to the tile's four borders and corners, in pixels.
+            const double dn = ly + 0.5, ds = T - ly - 0.5, dw = lx + 0.5, de = T - lx - 0.5;
+            const double cornerDist[4] = {std::hypot(dw, dn), std::hypot(de, dn), std::hypot(dw, ds), std::hypot(de, ds)};
+            const double edgeDist[4] = {dn, ds, dw, de};
+
+            double w[9];
+            // Corners: fall off with distance from their corner; zero on the two borders they are not shared across.
+            for (int k = 0; k < 4; ++k)
+                w[k] = falloff(cornerDist[k], cornerR);
+            w[0] *= fade(ds, band) * fade(de, band);
+            w[1] *= fade(ds, band) * fade(dw, band);
+            w[2] *= fade(dn, band) * fade(de, band);
+            w[3] *= fade(dn, band) * fade(dw, band);
+            // Edges: fall off with distance from their border, and towards the corners (zero on the side borders).
+            for (int k = 0; k < 4; ++k)
+                w[4 + k] = falloff(edgeDist[k], band);
+            w[4] *= fade(std::min(dw, de), cornerR) * fade(ds, band);
+            w[5] *= fade(std::min(dw, de), cornerR) * fade(dn, band);
+            w[6] *= fade(std::min(dn, ds), cornerR) * fade(de, band);
+            w[7] *= fade(std::min(dn, ds), cornerR) * fade(dw, band);
+            // Interior: zero on every border.
+            w[8] = fade(dn, band) * fade(ds, band) * fade(dw, band) * fade(de, band);
+
+            double sum = 0.0;
+            size_t idx[9];
+            for (int k = 0; k < 9; ++k)
             {
-                idx[k] = size_t(Wrap(py[k], S)) * S + size_t(Wrap(px[k], S));
-                w[k] = std::pow(edgeBand / d[k], 8.0) * std::exp2(8.0 * stored[idx[k] * 4 + 3]);
+                const int sx = Wrap(ox[size_t(src[k])] + offX[k], S), sy = Wrap(oy[size_t(src[k])] + offY[k], S);
+                idx[k] = size_t(sy) * S + size_t(sx);
+                // Priority (features win) plus noise, both read at the source texel. Tiles that share a source read
+                // the same texel, so they agree on its weight; the noise makes the region outlines irregular.
+                const double noise = Fbm((sx + 0.5f) / S, (sy + 0.5f) / S, 32, 2, seed + 7u) - 0.5;
+                w[k] = w[k] * w[k] * std::exp2(priority * stored[idx[k] * 4 + 3] + noiseAmt * noise);
                 sum += w[k];
             }
             double sum2 = 0.0;
@@ -524,21 +605,97 @@ void BuildWangAtlas(std::vector<float>& stored, std::vector<float>& dec, uint32_
             }
             const double norm = 1.0 / std::sqrt(sum2);
             const size_t o = size_t(y) * S + x;
-            double a = 0.0;
             for (int c = 0; c < 3; ++c)
             {
                 double g = 0.0;
-                for (int k = 0; k < 5; ++k)
+                for (int k = 0; k < 9; ++k)
                     g += w[k] * (stored[idx[k] * 4 + c] - 0.5);
-                float gv = Quantize(float(0.5 + g * norm)) / 255.0f;
-                outS[o * 4 + c] = gv;
-                outD[o * 3 + c] = LutLookup(lut0, c, gv);
+                outS[o * 4 + c] = float(0.5 + g * norm);
             }
-            for (int k = 0; k < 5; ++k)
+            double a = 0.0;
+            for (int k = 0; k < 9; ++k)
                 a += w[k] * stored[idx[k] * 4 + 3];
-            outS[o * 4 + 3] = Quantize(float(a)) / 255.0f;
+            outS[o * 4 + 3] = float(a);
+
+            const double edgeDistMin = std::min(std::min(dn, ds), std::min(dw, de));
+            const double cornerDistMin = std::min(std::min(cornerDist[0], cornerDist[1]), std::min(cornerDist[2], cornerDist[3]));
+            group[o] = std::min(int(edgeDistMin / binStep), edgeBins - 1) * cornerBins +
+                       std::min(int(cornerDistMin / binStep), cornerBins - 1);
         }
     });
+
+    // Where several sources overlap, the priority blend keeps whichever is brightest, so those zones come out
+    // brighter and higher than the texture. In Wang tiles they always sit near the borders and would show up as
+    // light strips along them. So every group is given the source's own mean and standard deviation, channel by
+    // channel (the channels are Gaussian, so this restores their distribution). The group statistics are averaged
+    // with the neighbouring groups first, so the correction changes smoothly across the tile. Both sides of a
+    // border fall in the same group and are corrected the same way, so the tiles still match.
+    const size_t groups = size_t(edgeBins) * cornerBins;
+    std::vector<double> count(groups), sum(groups * 4), sum2(groups * 4);
+    for (size_t i = 0; i < group.size(); ++i)
+    {
+        const size_t g = size_t(group[i]);
+        count[g] += 1.0;
+        for (int c = 0; c < 4; ++c)
+        {
+            sum[g * 4 + c] += outS[i * 4 + c];
+            sum2[g * 4 + c] += double(outS[i * 4 + c]) * outS[i * 4 + c];
+        }
+    }
+    double srcMean[4] = {}, srcStd[4] = {};
+    for (int c = 0; c < 4; ++c)
+    {
+        double s1 = 0.0, s2 = 0.0;
+        for (size_t i = 0; i < size_t(S) * S; ++i)
+        {
+            s1 += stored[i * 4 + c];
+            s2 += double(stored[i * 4 + c]) * stored[i * 4 + c];
+        }
+        srcMean[c] = s1 / double(size_t(S) * S);
+        srcStd[c] = std::sqrt(std::max(1e-12, s2 / double(size_t(S) * S) - srcMean[c] * srcMean[c]));
+    }
+    std::vector<float> scale(groups * 4, 1.0f), shift(groups * 4, 0.0f);
+    for (int e = 0; e < edgeBins; ++e)
+        for (int k = 0; k < cornerBins; ++k)
+        {
+            double n = 0.0, s1[4] = {}, s2[4] = {};
+            for (int de = -1; de <= 1; ++de)
+                for (int dk = -1; dk <= 1; ++dk)
+                {
+                    const int ee = e + de, kk = k + dk;
+                    if (ee < 0 || ee >= edgeBins || kk < 0 || kk >= cornerBins)
+                        continue;
+                    const size_t g = size_t(ee) * cornerBins + kk;
+                    n += count[g];
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        s1[c] += sum[g * 4 + c];
+                        s2[c] += sum2[g * 4 + c];
+                    }
+                }
+            if (n < 16.0)
+                continue;
+            const size_t g = size_t(e) * cornerBins + k;
+            for (int c = 0; c < 4; ++c)
+            {
+                const double m = s1[c] / n, sd = std::sqrt(std::max(1e-12, s2[c] / n - m * m));
+                scale[g * 4 + c] = float(srcStd[c] / sd);
+                shift[g * 4 + c] = float(srcMean[c] - m * srcStd[c] / sd);
+            }
+        }
+    for (size_t i = 0; i < group.size(); ++i)
+        for (int c = 0; c < 4; ++c)
+        {
+            const size_t g = size_t(group[i]);
+            outS[i * 4 + c] = outS[i * 4 + c] * scale[g * 4 + c] + shift[g * 4 + c];
+        }
+    for (size_t o = 0; o < size_t(S) * S; ++o)
+    {
+        for (int c = 0; c < 4; ++c)
+            outS[o * 4 + c] = Quantize(outS[o * 4 + c]) / 255.0f;
+        for (int c = 0; c < 3; ++c)
+            outD[o * 3 + c] = LutLookup(lut, c, outS[o * 4 + c]);
+    }
     stored.swap(outS);
     dec.swap(outD);
 }
@@ -784,16 +941,29 @@ BakedTexture BakeTexture(const SourceImage& input, const BakeOptions& options)
             stored[i * 4 + 3] = Quantize(float(q[i])) / 255.0f;
     }
 
-    // 5. Optional re-layout into a Wang tile atlas (still one texture of the same size).
-    if (options.layout == TextureLayout::WangAtlas)
-    {
-        std::vector<uint8_t> q(n * 4);
-        for (size_t i = 0; i < n * 4; ++i)
-            q[i] = Quantize(stored[i]);
-        std::vector<float> lut0(BakedTexture::kLutSize * 4, 0.0f);
+    // 5. Optional re-layout into a Wang tile atlas (still one texture of the same size). Every mip level of the
+    //    atlas is synthesised from the same mip level of the source rather than downsampled from the atlas: a
+    //    downsampled border texel would average in the tile's unique interior, which the tile next to it on screen
+    //    does not have, and distant Wang tiles would show seams.
+    const bool wang = options.layout == TextureLayout::WangAtlas;
+    std::vector<float> srcStored, srcDec;
+    auto buildWangLevel = [&](uint32_t size, uint32_t level) {
+        const size_t count = size_t(size) * size;
+        std::vector<uint8_t> q(count * 4);
+        for (size_t i = 0; i < count * 4; ++i)
+            q[i] = Quantize(srcStored[i]);
+        std::vector<float> lut(BakedTexture::kLutSize * 4, 0.0f);
         for (int k = 0; k < 3; ++k)
-            BuildLutChannel(q, dec, n, k, lut0.data());
-        BuildWangAtlas(stored, dec, w, lut0.data(), options.seed);
+            BuildLutChannel(q, srcDec, count, k, lut.data());
+        stored = srcStored;
+        dec = srcDec;
+        BuildWangAtlas(stored, dec, size, level, lut.data(), options.seed, out.wangTileForCorners);
+    };
+    if (wang)
+    {
+        srcStored = stored;
+        srcDec = dec;
+        buildWangLevel(w, 0);
     }
 
     // 6. Content analysis on the final layout.
@@ -838,8 +1008,17 @@ BakedTexture BakeTexture(const SourceImage& input, const BakeOptions& options)
         if (level + 1 < out.mipCount)
         {
             uint32_t nw = std::max(1u, mw / 2), nh = std::max(1u, mh / 2);
-            stored = Downsample<4>(stored, mw, mh, nw, nh);
-            dec = Downsample<3>(dec, mw, mh, nw, nh);
+            if (wang && nw / BakedTexture::kWangTilesPerSide >= 4) // tiles of at least 4x4 texels
+            {
+                srcStored = Downsample<4>(srcStored, mw, mh, nw, nh);
+                srcDec = Downsample<3>(srcDec, mw, mh, nw, nh);
+                buildWangLevel(nw, level + 1);
+            }
+            else
+            {
+                stored = Downsample<4>(stored, mw, mh, nw, nh);
+                dec = Downsample<3>(dec, mw, mh, nw, nh);
+            }
             mw = nw;
             mh = nh;
         }

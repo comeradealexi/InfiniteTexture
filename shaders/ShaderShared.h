@@ -15,6 +15,7 @@ using uint = uint32_t;
 struct float2 { float x, y; };
 struct float3 { float x, y, z; };
 struct float4 { float x, y, z, w; };
+struct uint4 { uint x, y, z, w; };
 struct float4x4 { float m[4][4]; };
 #define row_major
 #endif
@@ -38,6 +39,11 @@ struct float4x4 { float m[4][4]; };
 #define VIEW_HEIGHT         2
 #define VIEW_NORMALS        3
 #define VIEW_LANDMARKS      4
+#define VIEW_CELL_BORDERS   5 // white where cells / tiles meet; used by the seam metric
+
+#define PARALLAX_EXACT      0 // re-evaluate the full blend at every ray-march step
+#define PARALLAX_CACHED     1 // reuse the pixel's cell transforms along the ray: 3 taps per step
+#define PARALLAX_DOMINANT   2 // march only the strongest sample: 1 tap per step
 
 #define MAX_LANDMARKS       8
 #define MAX_SPRITES         64
@@ -66,7 +72,7 @@ struct GroundConstants
     uint   method;               // METHOD_*
     uint   blend;                // BLEND_* (hex tiling only)
     uint   priority;             // priority-weighted hex blend on/off
-    uint   rotate;               // random rotation per cell on/off
+    float  maxRotation;          // random rotation per cell is in [-maxRotation, maxRotation] radians (pi = any)
 
     // Landmark control and texture bombing
     uint   landmarks;            // on/off
@@ -92,12 +98,17 @@ struct GroundConstants
     uint   lighting;             // on/off
     float  bumpHeight;           // metres of relief for the full 0..1 height range
     uint   parallax;             // on/off
-    float  parallaxDepth;        // metres
+    uint   parallaxMode;         // PARALLAX_*
 
+    float  parallaxDepth;        // metres
     float  parallaxSteps;
     float  parallaxFadeDistance; // metres; parallax fades out towards this distance
+    uint   flip180;              // add a random 180 degree turn per cell (keeps line directions)
+
     float  puddles;              // 0..1
     float  snow;                 // 0..1
+    float  pad0;
+    float  pad1;
 
     // Frame, debug
     float  frameIndex;
@@ -108,7 +119,7 @@ struct GroundConstants
     uint   overlay;              // cell overlay on/off
     uint   split;                // split screen on/off
     float  splitX;               // split position in pixels
-    float  pad0;
+    float  pad2;
 };
 
 // Data detected offline in the texture (register b1). Rewritten only when the texture is re-baked.
@@ -117,10 +128,11 @@ struct FeatureConstants
     float4 landmarks[MAX_LANDMARKS]; // xy centre (texture uv), z radius, w score
     float4 sprites[MAX_SPRITES];     // xy centre (texture uv), z radius, w area
     float4 mipStd[MAX_MIPS];         // standard deviation of the stored rgba at each mip
+    uint4  wangTile[4];              // Wang corner code (0..15) -> tile index in the atlas, 4 per element
     uint   landmarkCount;
     uint   spriteCount;
-    uint   pad1;
-    uint   pad2;
+    uint   pad3;
+    uint   pad4;
 };
 
 // TAA resolve (register b0 of Resolve.hlsl).
@@ -131,7 +143,7 @@ struct ResolveConstants
     uint   taa;                      // 0 = plain copy
     float  currentWeight;            // blend factor of the new frame
     uint   historyValid;
-    float  pad3;
+    float  pad5;
     float2 viewportSize;
     float2 invViewportSize;
 };

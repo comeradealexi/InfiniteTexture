@@ -47,7 +47,10 @@ std::vector<LibraryTexture> LoadLibrary(const fs::path& dir)
         t.metres = float(atof(cols[2].c_str()));
         t.author = cols[3];
         t.note = cols[4];
-        t.directional = cols.size() > 5 && cols[5] == "yes";
+        // Rotation: "any", "none", "flip" (180 degrees only), "small" (+-15 degrees) or "small+flip".
+        const std::string rot = cols.size() > 5 ? cols[5] : "any";
+        t.maxRotation = rot == "any" ? 180.0f : rot.rfind("small", 0) == 0 ? 15.0f : 0.0f;
+        t.flip180 = rot.find("flip") != std::string::npos;
         out.push_back(t);
     }
     fclose(f);

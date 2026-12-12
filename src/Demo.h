@@ -64,10 +64,15 @@ enum RtvSlot : UINT
     RtvCount = 8,
 };
 
+// One line of the measurement table (see Metrics.h).
 struct MeasureRow
 {
     std::string name;
-    float score = 0, lag = 0, groundMs = 0;
+    float score = 0;      // repetition: highest autocorrelation at a lag of a quarter repeat or more
+    float lag = 0;        // where that was found, metres
+    float border = 1;     // seams: gradient across cell borders / along them. ~1 = invisible, > 1 = seams
+    float detail = 1;     // fine detail relative to a naive render of the same texture (< 1 = washed out)
+    float groundMs = 0;   // GPU time of the ground pass, median
 };
 
 class Demo
@@ -77,6 +82,7 @@ public:
     void Run();
     void RunCapture(const fs::path& dir);
     void RunSuite(const fs::path& dir);
+    void RunMeasure(); // prints the scores of every preset
     void Shutdown();
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
@@ -95,6 +101,7 @@ private:
     void UpdateCamera(float dt);
     void OnKey(WPARAM key);
     void ApplyPreset(int i);
+    void TextureRotationDefaults(float& maxRotation, bool& flip180) const;
     void ApplyCamera(int i);
     void DrawGui();
     bool ReadCapture(std::vector<uint8_t>& rgba, uint32_t& pitch);
@@ -156,7 +163,7 @@ private:
     std::string m_loadError;
 
     Settings m_settings;
-    int m_activePreset = 9;
+    int m_activePreset = 8; // "9 Everything" (no TAA)
     Camera m_camera;
     float m_moveSpeed = 8.0f;
     bool m_keys[256] = {};

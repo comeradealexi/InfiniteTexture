@@ -563,6 +563,9 @@ void Demo::UploadBaked(const BakedTexture& baked)
     for (UINT m = 0; m < mips && m < MAX_MIPS; ++m)
         fc.mipStd[m] = {baked.mipStd[m * 4 + 0], baked.mipStd[m * 4 + 1], baked.mipStd[m * 4 + 2],
                         baked.mipStd[m * 4 + 3]};
+    for (uint32_t i = 0; i < 4; ++i)
+        fc.wangTile[i] = {baked.wangTileForCorners[i * 4 + 0], baked.wangTileForCorners[i * 4 + 1],
+                          baked.wangTileForCorners[i * 4 + 2], baked.wangTileForCorners[i * 4 + 3]};
     memcpy(m_featuresPtr, &fc, sizeof(fc));
 }
 
@@ -596,6 +599,7 @@ void Demo::Resize(uint32_t w, uint32_t h)
 
 void Demo::Render(bool capture, bool drawUi)
 {
+    EnforceTaaRequirements(m_settings);
     const UINT fi = m_swapChain->GetCurrentBackBufferIndex();
     WaitForValue(m_frameFence[fi]);
 
@@ -645,7 +649,9 @@ void Demo::Render(bool capture, bool drawUi)
     gc.method = uint32_t(s.method);
     gc.blend = uint32_t(s.blend);
     gc.priority = s.priority;
-    gc.rotate = s.rotate;
+    gc.maxRotation = s.maxRotation * kPi / 180.0f;
+    gc.flip180 = s.flip180;
+    gc.parallaxMode = uint32_t(s.parallaxMode);
 
     gc.landmarks = s.landmarks;
     gc.landmarkKeep = s.landmarkKeep;
@@ -826,7 +832,6 @@ bool Demo::SelectLibraryTexture(int index)
         img = GenerateProceduralGround(1024);
         m_sourceName = "procedural ground";
         m_settings.tileSize = 4.0f;
-        m_settings.rotate = true;
     }
     else
     {
@@ -838,10 +843,10 @@ bool Demo::SelectLibraryTexture(int index)
         }
         m_sourceName = t.id;
         m_settings.tileSize = t.metres; // real-world size from Poly Haven
-        m_settings.rotate = !t.directional;
     }
     m_source = std::move(img);
     m_libraryIndex = index;
+    TextureRotationDefaults(m_settings.maxRotation, m_settings.flip180);
     m_bakeValid[0] = m_bakeValid[1] = false;
     m_loadError.clear();
     m_historyValid = false;
@@ -856,12 +861,27 @@ void Demo::ApplyCamera(int i)
     m_historyValid = false;
 }
 
+// Directional textures (ripples, planks, tracks, baked shadows) look wrong when cells rotate freely, so the library
+// manifest gives each texture its own default rotation range.
+void Demo::TextureRotationDefaults(float& maxRotation, bool& flip180) const
+{
+    const Settings defaults;
+    maxRotation = defaults.maxRotation;
+    flip180 = defaults.flip180;
+    if (m_libraryIndex >= 0)
+    {
+        maxRotation = m_library[size_t(m_libraryIndex)].maxRotation;
+        flip180 = m_library[size_t(m_libraryIndex)].flip180;
+    }
+}
+
 void Demo::ApplyPreset(int i)
 {
-    ResetTechnique(m_settings);
+    float maxRotation;
+    bool flip180;
+    TextureRotationDefaults(maxRotation, flip180);
+    ResetTechnique(m_settings, maxRotation, flip180);
     Presets()[size_t(i)].apply(m_settings);
-    if (m_libraryIndex >= 0 && m_library[size_t(m_libraryIndex)].directional)
-        m_settings.rotate = false; // rotating ripples, planks or baked shadows looks wrong
     m_activePreset = i;
     m_historyValid = false;
 }
@@ -886,10 +906,8 @@ void Demo::UpdateCamera(float dt)
 void Demo::OnKey(WPARAM key)
 {
     Settings& s = m_settings;
-    if (key >= '1' && key <= '9')
+    if (key >= '1' && key <= '9') // the presets without TAA; the TAA modes are in the GUI
         ApplyPreset(int(key - '1'));
-    else if (key == '0')
-        ApplyPreset(9);
     else if (key == VK_TAB)
         s.split = !s.split;
     else if (key == 'G')

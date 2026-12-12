@@ -14,7 +14,9 @@ enum Method { MethodNaive = METHOD_NAIVE, MethodRandomCells = METHOD_RANDOM_CELL
 enum Blend { BlendLinear = BLEND_LINEAR, BlendHistogram = BLEND_HISTOGRAM, BlendStochastic = BLEND_STOCHASTIC };
 enum MacroMode { MacroOff = MACRO_OFF, MacroProcedural = MACRO_NOISE, MacroSelf = MACRO_SELF };
 enum View { ViewFinal = VIEW_FINAL, ViewRaw = VIEW_RAW, ViewHeight = VIEW_HEIGHT, ViewNormals = VIEW_NORMALS,
-            ViewLandmarks = VIEW_LANDMARKS };
+            ViewLandmarks = VIEW_LANDMARKS, ViewCellBorders = VIEW_CELL_BORDERS };
+enum ParallaxMode { ParallaxExact = PARALLAX_EXACT, ParallaxCached = PARALLAX_CACHED,
+                    ParallaxDominant = PARALLAX_DOMINANT };
 
 // GUI names, in enum order.
 inline const char* const kMethodNames[] = {"Naive repeat", "Random cells (offset+rotation)", "Hex tiling (3 samples)",
@@ -23,8 +25,10 @@ inline const char* const kBlendNames[] = {"Linear colour blend", "Histogram-pres
                                           "Stochastic single tap (TAA)"};
 inline const char* const kMacroNames[] = {"Off", "Procedural noise", "Self (texture at coarse scale)"};
 inline const char* const kViewNames[] = {"Final", "Raw stored Gaussian data", "Height / priority (alpha)", "Normals",
-                                         "Landmark highlight"};
-inline const char* const kLayoutNames[] = {"Original", "Wang tile atlas (16 tiles)"};
+                                         "Landmark highlight", "Cell borders"};
+inline const char* const kLayoutNames[] = {"Original", "Wang corner tile atlas (16 tiles)"};
+inline const char* const kParallaxNames[] = {"Exact (full blend per step)", "Cached cells (3 taps per step)",
+                                             "Dominant sample (1 tap per step)"};
 
 struct Settings
 {
@@ -32,7 +36,8 @@ struct Settings
     int method = MethodHex;          // Method
     int blend = BlendHistogram;      // Blend: how the 3 hex samples are combined
     bool priority = true;            // let the alpha channel (features such as stones) win the hex blend
-    bool rotate = true;              // random rotation per cell (turn off for directional textures)
+    float maxRotation = 180.0f;      // random rotation per cell within +-this many degrees (180 = any angle)
+    bool flip180 = false;            // also turn cells by 180 degrees at random (keeps lines parallel)
     float cellDensity = 0.6f;        // cells per texture repeat: smaller cells hide more, but cut features more
     float sharpness = 6.0f;          // exponent on the blend weights: higher = narrower transitions
     float priorityStrength = 0.75f;  // how strongly priority overrides the geometric weights
@@ -48,9 +53,10 @@ struct Settings
     float selfMacroScale = 160.0f;   // metres per repeat when the texture is used as its own macro variation
     bool lighting = false;           // light the height (alpha) channel as a bump map
     bool parallax = false;           // parallax occlusion mapping on the height channel
+    int parallaxMode = ParallaxCached; // ParallaxMode: what height the ray march evaluates per step
     float puddles = 0.0f;            // water level, 0..1 (fills the low parts of the height)
     float snow = 0.0f;               // snow cover, 0..1 (settles on high, flat parts)
-    bool taa = false;                // temporal anti-aliasing (required by the stochastic blend)
+    bool taa = false;                // temporal anti-aliasing: off unless turned on explicitly
     TextureLayout layout = TextureLayout::Original; // the Wang method needs the texture re-baked as an atlas
 
     // ---- Scene and look (presets leave these alone)
@@ -70,16 +76,24 @@ struct Settings
 
 struct Preset
 {
-    const char* name;
+    const char* key;  // stable identifier, used for file names
+    const char* name; // shown in the GUI
     const char* help;
+    bool taa;         // a TAA mode: listed separately, and the only presets that turn TAA on
     std::function<void(Settings&)> apply;
 };
 
 // Turns every technique option off again (scene settings such as the sun or tile size are left alone).
-void ResetTechnique(Settings& s);
+// Rotation goes back to the default for the current texture.
+void ResetTechnique(Settings& s, float textureMaxRotation, bool textureFlip180);
 
-// The numbered presets (keys 1-9, 0): each builds on a reset technique state.
+// The presets: first the ones without TAA (keys 1-9), then the TAA modes. Each starts from a reset state.
 const std::vector<Preset>& Presets();
+int FindPreset(const char* key); // index into Presets(), -1 if unknown
+
+// Effects that only work with TAA (the stochastic blend) are never left on without it: TAA has to be enabled
+// explicitly first, and turning TAA off falls back to the histogram-preserving blend.
+void EnforceTaaRequirements(Settings& s);
 
 struct CameraPreset
 {

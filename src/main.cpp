@@ -4,6 +4,7 @@
 //   InfiniteTexture.exe [image.png|jpg]       use your own (ideally tileable) texture instead of the procedural one
 //   InfiniteTexture.exe --capture <dir>       render every preset to PNGs + GPU timings + repetition scores, exit
 //   InfiniteTexture.exe --suite <dir>         repetition score of every preset on every texture in textures/
+//   InfiniteTexture.exe --measure [image]     print the scores of every preset for one texture, exit
 //
 // Everything is controlled from the GUI panel; see README.md for the techniques.
 
@@ -24,6 +25,7 @@ int wmain(int argc, wchar_t** argv)
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     fs::path captureDir, suiteDir;
+    bool measure = false;
     std::wstring imagePath;
     for (int i = 1; i < argc; ++i)
     {
@@ -32,6 +34,8 @@ int wmain(int argc, wchar_t** argv)
             captureDir = argv[++i];
         else if (a == L"--suite" && i + 1 < argc)
             suiteDir = argv[++i];
+        else if (a == L"--measure")
+            measure = true;
         else
             imagePath = a;
     }
@@ -64,6 +68,8 @@ int wmain(int argc, wchar_t** argv)
         demo.RunCapture(captureDir);
     else if (!suiteDir.empty())
         demo.RunSuite(suiteDir);
+    else if (measure)
+        demo.RunMeasure();
     else
         demo.Run();
     demo.Shutdown();

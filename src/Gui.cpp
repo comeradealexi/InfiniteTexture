@@ -41,27 +41,34 @@ void Demo::DrawGui()
     ImGui::Checkbox("VSync", &m_vsync);
     ImGui::Separator();
 
-    // ---- presets
-    ImGui::TextUnformatted("Presets (keys 1-9, 0)");
-    const float avail = ImGui::GetContentRegionAvail().x;
-    float x = 0.0f;
-    for (int i = 0; i < int(Presets().size()); ++i)
+    // ---- presets: the regular ones first, then the TAA modes in a group of their own
+    for (int group = 0; group < 2; ++group)
     {
-        const Preset& p = Presets()[size_t(i)];
-        const float w = ImGui::CalcTextSize(p.name).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-        if (i > 0 && x + w < avail)
-            ImGui::SameLine();
-        else if (i > 0)
-            x = 0.0f;
-        x += w + ImGui::GetStyle().ItemSpacing.x;
-        const bool active = m_activePreset == i;
-        if (active)
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
-        if (ImGui::Button(p.name))
-            ApplyPreset(i);
-        if (active)
-            ImGui::PopStyleColor();
-        ImGui::SetItemTooltip("%s", p.help);
+        ImGui::TextUnformatted(group == 0 ? "Presets, no TAA (keys 1-9)" : "TAA modes (turn TAA on)");
+        const float avail = ImGui::GetContentRegionAvail().x;
+        float x = 0.0f;
+        bool first = true;
+        for (int i = 0; i < int(Presets().size()); ++i)
+        {
+            const Preset& p = Presets()[size_t(i)];
+            if (p.taa != (group == 1))
+                continue;
+            const float w = ImGui::CalcTextSize(p.name).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+            if (!first && x + w < avail)
+                ImGui::SameLine();
+            else
+                x = 0.0f;
+            first = false;
+            x += w + ImGui::GetStyle().ItemSpacing.x;
+            const bool active = m_activePreset == i;
+            if (active)
+                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyle().Colors[ImGuiCol_ButtonActive]);
+            if (ImGui::Button(p.name))
+                ApplyPreset(i);
+            if (active)
+                ImGui::PopStyleColor();
+            ImGui::SetItemTooltip("%s", p.help);
+        }
     }
     if (m_activePreset >= 0)
         ImGui::TextWrapped("%s", Presets()[size_t(m_activePreset)].help);
@@ -153,15 +160,31 @@ void Demo::DrawGui()
         {
             ImGui::SliderFloat("Cell density", &s.cellDensity, 0.15f, 3.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
             HelpMarker("Bigger cells keep large features intact; smaller cells break repetition faster but blend more.");
-            ImGui::Checkbox("Random rotation", &s.rotate);
-            HelpMarker("Hugely effective against repetition, but rotates any baked lighting and breaks structured "
-                       "textures (bricks, planks).");
+            ImGui::SliderFloat("Max rotation", &s.maxRotation, 0.0f, 180.0f, "up to %.0f deg");
+            HelpMarker("Random rotation per cell, up to this angle (180 = any angle). Hugely effective against "
+                       "repetition, but it also rotates baked lighting and directional patterns. Directional library "
+                       "textures default to a small range.");
+            ImGui::Checkbox("Random 180 degree flips", &s.flip180);
+            HelpMarker("Also turn cells by 180 degrees at random. Lines such as ripples or planks stay parallel; "
+                       "baked shadows would point the other way.");
         }
         if (s.method == MethodHex)
         {
-            ImGui::Combo("Blend", &s.blend, kBlendNames, IM_ARRAYSIZE(kBlendNames));
-            if (s.blend == BlendStochastic && !s.taa)
-                ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1), "Stochastic blending is noisy without TAA.");
+            // The stochastic blend only works with TAA, so it can only be chosen once TAA is on.
+            if (ImGui::BeginCombo("Blend", kBlendNames[s.blend]))
+            {
+                for (int b = 0; b < int(std::size(kBlendNames)); ++b)
+                {
+                    const bool needsTaa = b == BlendStochastic && !s.taa;
+                    ImGui::BeginDisabled(needsTaa);
+                    if (ImGui::Selectable(kBlendNames[b], s.blend == b))
+                        s.blend = b;
+                    ImGui::EndDisabled();
+                    if (needsTaa)
+                        ImGui::SetItemTooltip("Needs TAA: enable it under Anti-aliasing first.");
+                }
+                ImGui::EndCombo();
+            }
             if (s.blend != BlendStochastic)
             {
                 ImGui::Checkbox("Priority weighting (alpha)", &s.priority);
@@ -230,16 +253,24 @@ void Demo::DrawGui()
         ImGui::Checkbox("Parallax occlusion mapping", &s.parallax);
         ImGui::SliderFloat("Parallax depth", &s.parallaxDepth, 0.0f, 0.2f, "%.3f m");
         ImGui::SliderInt("Parallax steps", &s.parallaxSteps, 4, 48);
+        ImGui::Combo("Parallax height", &s.parallaxMode, kParallaxNames, IM_ARRAYSIZE(kParallaxNames));
+        HelpMarker("What the ray march evaluates at each step (hex tiling only). Exact re-runs the whole blend; "
+                   "Cached reuses the pixel's three cell transforms, nearly identical and much cheaper; Dominant "
+                   "marches only the strongest sample, which is wrong where samples blend.");
         ImGui::SliderFloat("Parallax distance", &s.parallaxDistance, 5.0f, 100.0f, "%.0f m");
         ImGui::SliderFloat("Puddles", &s.puddles, 0.0f, 1.0f);
         ImGui::SliderFloat("Snow", &s.snow, 0.0f, 1.0f);
     }
 
     // ---- AA
-    if (ImGui::CollapsingHeader("Anti-aliasing"))
+    if (ImGui::CollapsingHeader("Anti-aliasing", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::Checkbox("TAA (key T)", &s.taa);
-        ImGui::SliderFloat("Current frame weight", &s.taaBlend, 0.03f, 0.5f);
+        HelpMarker("Temporal anti-aliasing: off by default, and only the TAA modes turn it on. Everything else works "
+                   "without it. The stochastic blend needs it and can only be selected while it is on; turning TAA "
+                   "off switches that blend back to histogram-preserving.");
+        if (s.taa)
+            ImGui::SliderFloat("Current frame weight", &s.taaBlend, 0.03f, 1.0f);
     }
 
     // ---- view
@@ -266,23 +297,27 @@ void Demo::DrawGui()
     }
 
     // ---- measurement
-    if (ImGui::CollapsingHeader("Measure repetition", ImGuiTreeNodeFlags_DefaultOpen))
+    if (ImGui::CollapsingHeader("Measure", ImGuiTreeNodeFlags_DefaultOpen))
     {
-        ImGui::TextWrapped("Renders the top-down view and computes the luminance autocorrelation. The score is the "
-                           "highest correlation at any shift of a quarter repeat or more: ~1 = obvious repeat, ~0 = none. The camera "
-                           "height scales with metres per repeat so different textures are comparable.");
+        ImGui::TextWrapped("Renders the top-down view (camera height scaled with metres per repeat) and scores it:");
+        ImGui::BulletText("Repetition: highest autocorrelation at a shift of a quarter repeat or more. ~1 = obvious "
+                          "repeat, ~0 = none.");
+        ImGui::BulletText("Seams: on the lines where cells meet, contrast across the line vs along it. ~1 = "
+                          "invisible, above 1 = visible seams.");
+        ImGui::BulletText("Detail: fine contrast vs a naive render. Below 1 = washed out.");
         if (ImGui::Button("Measure current"))
             m_pendingMeasureCurrent = true;
         ImGui::SameLine();
         if (ImGui::Button("Measure all presets"))
             m_pendingMeasureAll = true;
         if (!m_measurements.empty() &&
-            ImGui::BeginTable("measure", 4,
+            ImGui::BeginTable("measure", 5,
                               ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
         {
             ImGui::TableSetupColumn("Settings");
             ImGui::TableSetupColumn("Repetition");
-            ImGui::TableSetupColumn("at lag");
+            ImGui::TableSetupColumn("Seams");
+            ImGui::TableSetupColumn("Detail");
             ImGui::TableSetupColumn("GPU ms");
             ImGui::TableHeadersRow();
             for (const MeasureRow& r : m_measurements)
@@ -291,10 +326,17 @@ void Demo::DrawGui()
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(r.name.c_str());
                 ImGui::TableNextColumn();
-                const float t = std::clamp(r.score, 0.0f, 1.0f);
-                ImGui::TextColored(ImVec4(0.4f + 0.6f * t, 1.0f - 0.6f * t, 0.4f, 1.0f), "%.3f", r.score);
+                // Green when good, red when bad.
+                auto colour = [](float bad) {
+                    const float t = std::clamp(bad, 0.0f, 1.0f);
+                    return ImVec4(0.4f + 0.6f * t, 1.0f - 0.6f * t, 0.4f, 1.0f);
+                };
+                ImGui::TextColored(colour(r.score), "%.3f", r.score);
+                ImGui::SetItemTooltip("at a lag of %.1f m", r.lag);
                 ImGui::TableNextColumn();
-                ImGui::Text("%.1f m", r.lag);
+                ImGui::TextColored(colour((r.border - 1.0f) * 2.0f), "%.2f", r.border);
+                ImGui::TableNextColumn();
+                ImGui::TextColored(colour(std::fabs(std::log2(std::max(r.detail, 1e-3f))) * 2.0f), "%.2f", r.detail);
                 ImGui::TableNextColumn();
                 ImGui::Text("%.3f", r.groundMs);
             }

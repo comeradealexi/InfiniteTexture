@@ -136,6 +136,16 @@ struct Xform
     float    suppress; // 1 if landmark control hides the landmarks of this cell
 };
 
+// Random rotation angle: uniform in [-maxRotation, maxRotation], plus an optional random 180 degree turn.
+// Directional textures (ripples, planks, tracks) keep their direction with a small range and/or flips only.
+float RandomAngle(uint h)
+{
+    float angle = (U01(h) * 2.0 - 1.0) * Frame.maxRotation;
+    if (Frame.flip180 != 0 && (HashU(h ^ 0x1b873593U) & 1) != 0)
+        angle += TWO_PI * 0.5;
+    return angle;
+}
+
 // Random transform for a cell. With landmark control on, each cell keeps the texture's landmarks only with
 // probability Frame.landmarkKeep; otherwise they are suppressed in that cell (see LandmarkFactors).
 Xform CellXform(int2 id, uint salt, bool landmarks)
@@ -144,9 +154,8 @@ Xform CellXform(int2 id, uint salt, bool landmarks)
     Xform x;
     x.offset   = Rand2(h);
     x.suppress = (landmarks && Features.landmarkCount > 0 && U01(HashU(h ^ 0x5bd1e995U)) >= Frame.landmarkKeep) ? 1.0 : 0.0;
-    float angle = Frame.rotate != 0 ? U01(HashU(h ^ 0x02e5be93U)) * TWO_PI : 0.0;
     float s, c;
-    sincos(angle, s, c);
+    sincos(RandomAngle(HashU(h ^ 0x02e5be93U)), s, c);
     x.R   = float2x2(c, -s, s, c);
     x.dbg = float3(U01(HashU(h + 1)), U01(HashU(h + 2)), U01(HashU(h + 3)));
     return x;
@@ -248,7 +257,11 @@ float3 SharpWeights(float3 w)
 float3 LandmarkFactors(Xform xf[3], float2 tuv[3], out float3 amount)
 {
     [unroll] for (int i = 0; i < 3; ++i)
-        amount[i] = xf[i].suppress > 0.0 ? LandmarkMask(tuv[i]) : 0.0;
+    {
+        amount[i] = 0.0;
+        [branch] if (xf[i].suppress > 0.0)
+            amount[i] = LandmarkMask(tuv[i]);
+    }
     return lerp(1.0, 1e-4, amount);
 }
 
@@ -285,18 +298,22 @@ struct Ctx
     float2 pixel;
 };
 
-float WangPair(uint a, uint b) { return (a == 0) ? (b == 0 ? 0.0 : 1.0) : (b == 0 ? 3.0 : 2.0); }
+// Wang corner tiles: every lattice vertex gets a colour (0 or 1) from a hash, so the four tiles around a vertex
+// agree on it. A tile's four corner colours form a 4-bit code, and a table from the bake says where the tile with
+// that code sits in the 4x4 atlas.
+uint CornerColour(int2 vertex) { return (Hash2(vertex ^ int2(0x1d3, 0x2f1)) >> 9) & 1; }
 
-// Wang tile lookup: edge colours come from hashes of the edges themselves, so neighbouring tiles agree.
 float2 WangAtlasUV(float2 uv, out float2 tileCoord)
 {
     tileCoord = uv * WANG_TILES_PER_SIDE;
-    int2 t  = (int2)floor(tileCoord);
-    uint cN = (Hash2(t ^ int2(0x1d3, 0x2f1)) >> 9) & 1;
-    uint cS = (Hash2((t + int2(0, 1)) ^ int2(0x1d3, 0x2f1)) >> 9) & 1;
-    uint cW = (Hash2(t ^ int2(0x7a5, 0x0c9)) >> 9) & 1;
-    uint cE = (Hash2((t + int2(1, 0)) ^ int2(0x7a5, 0x0c9)) >> 9) & 1;
-    float2 cell = float2(WangPair(cW, cE), WangPair(cN, cS));
+    int2 t    = (int2)floor(tileCoord);
+    uint code = CornerColour(t) | CornerColour(t + int2(1, 0)) << 1 | CornerColour(t + int2(0, 1)) << 2 |
+                CornerColour(t + int2(1, 1)) << 3;
+    // Pick the component explicitly: indexing a constant-buffer vector with a dynamic index (wangTile[i][j])
+    // returned wrong entries here and made a few tiles dominate.
+    uint4 row  = Features.wangTile[code >> 2];
+    uint tile  = (code & 2) != 0 ? ((code & 1) != 0 ? row.w : row.z) : ((code & 1) != 0 ? row.y : row.x);
+    float2 cell = float2(tile % WANG_TILES_PER_SIDE, tile / WANG_TILES_PER_SIDE);
     return (cell + frac(tileCoord)) / WANG_TILES_PER_SIDE;
 }
 
@@ -408,6 +425,10 @@ Surface EvalSurface(Ctx ctx, float2 uv, float2 dx, float2 dy)
                 if (ctx.debugLandmarks)
                     s.landmark += W[j] * (InLandmark(tuv[j]) ? 1.0 : 0.0);
             }
+            // The height gradient averages to zero like the Gaussian colours, and blending it shrinks it the same
+            // way, so it gets the same variance correction. Otherwise the lighting would wash out where samples blend.
+            if (ctx.blend != BLEND_LINEAR)
+                s.hgrad *= rsqrt(dot(W, W));
             s.hgrad /= tile;
         }
 
@@ -477,6 +498,83 @@ float HeightAt(Ctx ctx, float2 uv, float2 dx, float2 dy)
     return h;
 }
 
+// The parallax ray march evaluates the height up to 64 times per pixel. For hex tiling that is the expensive part
+// of the whole shader, so Frame.parallaxMode can trade accuracy for speed:
+//   PARALLAX_EXACT     re-evaluate the full blend (hex grid, 3 hashed transforms, landmarks) at every step
+//   PARALLAX_CACHED    keep the 3 transforms and blend weights from the start of the ray: 3 taps per step. The ray
+//                      only moves a few centimetres, much less than a hex cell, so this is nearly identical.
+//   PARALLAX_DOMINANT  march only the strongest of the 3 samples: 1 tap per step, wrong where samples blend.
+struct HeightProbe
+{
+    Xform  xf[3];
+    float2 pivot[3];
+    float3 w;          // geometric weights at the start of the ray
+    float3 lm;         // landmark suppression factors at the start of the ray
+    Xform  domXf;      // the strongest sample at the start of the ray
+    float2 domPivot;
+};
+
+HeightProbe MakeHeightProbe(Ctx ctx, float2 uv, float2 dx, float2 dy)
+{
+    HeightProbe p = (HeightProbe)0;
+    HexGrid hg = MakeHexGrid(uv, Frame.cellDensity * HEX_SCALE);
+    float3  a;
+    float2  tuv[3];
+    [unroll] for (int i = 0; i < 3; ++i)
+    {
+        p.xf[i]    = CellXform(hg.v[i], 0, ctx.landmarks);
+        p.pivot[i] = hg.pivot[i];
+        a[i]       = SampleXform(p.xf[i], uv, hg.pivot[i], dx, dy, tuv[i]).a;
+    }
+    p.w  = hg.w;
+    p.lm = 1.0;
+    [branch] if (ctx.landmarks)
+    {
+        float3 amount;
+        p.lm = LandmarkFactors(p.xf, tuv, amount);
+    }
+    float3 W = ctx.priority ? PriorityWeights(hg.w, a) : hg.w;
+    W = ApplyFactors(W, p.lm);
+    p.domXf    = p.xf[2];
+    p.domPivot = p.pivot[2];
+    if (W.x >= W.y && W.x >= W.z)  { p.domXf = p.xf[0]; p.domPivot = p.pivot[0]; }
+    else if (W.y >= W.z)           { p.domXf = p.xf[1]; p.domPivot = p.pivot[1]; }
+    return p;
+}
+
+float ProbeHeight(Ctx ctx, HeightProbe p, float2 uv, float2 dx, float2 dy)
+{
+    float  h = 0.0;
+    float2 tuv;
+    [branch] if (Frame.parallaxMode == PARALLAX_DOMINANT)
+    {
+        h = SampleXform(p.domXf, uv, p.domPivot, dx, dy, tuv).a;
+    }
+    else
+    {
+        float3 a;
+        [unroll] for (int i = 0; i < 3; ++i)
+            a[i] = SampleXform(p.xf[i], uv, p.pivot[i], dx, dy, tuv).a;
+        float3 W = p.w;
+        if (ctx.priority)
+            W = PriorityWeights(p.w, a);
+        else if (ctx.blend == BLEND_STOCHASTIC)
+            W = SharpWeights(p.w);
+        h = dot(ApplyFactors(W, p.lm), a);
+    }
+    return h;
+}
+
+float MarchHeight(Ctx ctx, bool useProbe, HeightProbe p, float2 uv, float2 dx, float2 dy)
+{
+    float h = 0.0;
+    [branch] if (useProbe)
+        h = ProbeHeight(ctx, p, uv, dx, dy);
+    else
+        h = HeightAt(ctx, uv, dx, dy);
+    return h;
+}
+
 // Parallax occlusion mapping on the priority/height channel: march the view ray down through the height field
 // and return the uv where it hits. Fades out with distance, where the effect is sub-pixel anyway.
 float2 ParallaxUV(Ctx ctx, float2 uv, float2 dx, float2 dy, float3 world)
@@ -492,8 +590,13 @@ float2 ParallaxUV(Ctx ctx, float2 uv, float2 dx, float2 dy, float3 world)
         int    steps = (int)lerp(Frame.parallaxSteps, Frame.parallaxSteps * 0.5, V.y);
         float  step  = 1.0 / steps;
 
+        const bool  useProbe = ctx.method == METHOD_HEX && Frame.parallaxMode != PARALLAX_EXACT;
+        HeightProbe probe    = (HeightProbe)0;
+        [branch] if (useProbe)
+            probe = MakeHeightProbe(ctx, uv, dx, dy);
+
         float2 cur = uv;
-        float  layer = 0.0, surf = 1.0 - HeightAt(ctx, cur, dx, dy);
+        float  layer = 0.0, surf = 1.0 - MarchHeight(ctx, useProbe, probe, cur, dx, dy);
         float  prevLayer = layer, prevSurf = surf;
         [loop] for (int i = 0; i < 64 && i < steps && layer < surf; ++i)
         {
@@ -501,7 +604,7 @@ float2 ParallaxUV(Ctx ctx, float2 uv, float2 dx, float2 dy, float3 world)
             prevSurf  = surf;
             layer += step;
             cur   += dir * step;
-            surf   = 1.0 - HeightAt(ctx, cur, dx, dy);
+            surf   = 1.0 - MarchHeight(ctx, useProbe, probe, cur, dx, dy);
         }
         // Linear interpolation between the last two steps for the intersection.
         float after  = surf - layer;
@@ -538,7 +641,7 @@ void ApplyBombs(inout Surface s, Ctx ctx, float2 world, float2 dx, float2 dy)
         if (dl > rW)
             continue;
         float sn, cs;
-        sincos(U01(HashU(h2 + 2)) * TWO_PI, sn, cs);
+        sincos(RandomAngle(HashU(h2 + 2)), sn, cs);
         float2x2 R   = float2x2(cs, -sn, sn, cs);
         float    k   = 1.0 / (Frame.tileSize * scl);
         float2   tuv = sp.xy + mul(R, d) * k;
@@ -628,7 +731,9 @@ float4 PSMain(VSOut input) : SV_Target
         ctx.method = METHOD_NAIVE; ctx.landmarks = false; bombs = false; macro = 0; pom = false;
     }
 
-    float2 uv = pom ? ParallaxUV(ctx, uv0, dx, dy, input.world) : uv0;
+    float2 uv = uv0;
+    [branch] if (pom) // not ?: which would evaluate the ray march either way
+        uv = ParallaxUV(ctx, uv0, dx, dy, input.world);
     float2 world = uv * Frame.tileSize;
 
     Surface s = EvalSurface(ctx, uv, dx, dy);
@@ -697,6 +802,10 @@ float4 PSMain(VSOut input) : SV_Target
     {
         col = lerp(col, float3(1.0, 0.0, 0.8), saturate(s.landmark) * 0.75);
         col = lerp(col, float3(0.0, 0.7, 1.0), saturate(s.suppressed) * 0.35);
+    }
+    else if (view == VIEW_CELL_BORDERS)
+    {
+        col = saturate(s.edge).xxx; // where cells or tiles meet: the seam metric measures contrast along these lines
     }
 
     if (Frame.overlay != 0)

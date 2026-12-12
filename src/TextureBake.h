@@ -27,7 +27,7 @@ bool SavePngWIC(const std::wstring& path, uint32_t width, uint32_t height, const
 enum class TextureLayout
 {
     Original,  // the source texture as-is (after the Gaussian transform)
-    WangAtlas, // the source re-synthesised into 16 edge-matching Wang tiles packed 4x4 in the same texture
+    WangAtlas, // the source re-synthesised into 16 corner-matching Wang tiles packed 4x4 in the same texture
 };
 
 struct BakeOptions
@@ -81,6 +81,10 @@ struct BakedTexture
     //   sprites   = individual compact features (stones) that can be re-used for texture bombing
     std::vector<TextureFeature> landmarks;
     std::vector<TextureFeature> sprites;
+
+    // Wang corner tiles: corner code (NW | NE<<1 | SW<<2 | SE<<3, one bit per corner colour) -> tile index in the
+    // 4x4 atlas (row * 4 + column). Only meaningful for the Wang atlas layout.
+    uint32_t wangTileForCorners[16] = {};
 };
 
 BakedTexture BakeTexture(const SourceImage& src, const BakeOptions& options);
