@@ -454,9 +454,254 @@ SourceImage GenerateProceduralGround(uint32_t size)
 }
 
 // ==================================================================================================== bake
-BakedTexture BakeTexture(const SourceImage& src)
+namespace
 {
+float LutLookup(const float* lutLevel, int channel, float g)
+{
+    float f = Saturate(g) * 255.0f;
+    int i0 = std::min(int(f), 255);
+    int i1 = std::min(i0 + 1, 255);
+    return Lerpf(lutLevel[i0 * 4 + channel], lutLevel[i1 * 4 + channel], f - float(i0));
+}
+
+// Re-synthesises the texture as 16 Wang tiles (2 colours per edge) packed 4x4 so that the packing itself tiles
+// (Wei 2004, "Tile-based texture mapping on graphics hardware"). Edge colour sequence along both axes is 0,0,1,1,
+// so every (west,east) and (north,south) colour pair occurs exactly once, cyclically.
+//
+// Each tile is assembled from five source regions: one per edge plus its own interior. Pixels near an edge come
+// from the region owned by that edge's colour, addressed so that two tiles sharing an edge colour read source
+// pixels that continue straight across the edge: they match. The interior region is unique per tile, so the 16
+// tiles really are different. The regions are merged with the same priority-weighted, variance-preserving blend
+// as the shader's hex tiling, so the internal seams follow stone outlines rather than straight lines.
+// Works in Gaussian space; decorrelated colour for the result comes from the original mip-0 LUT.
+void BuildWangAtlas(std::vector<float>& stored, std::vector<float>& dec, uint32_t size, const float* lut0,
+                    uint32_t seed)
+{
+    const int S = int(size);
+    const int N = int(BakedTexture::kWangTilesPerSide);
+    const int T = S / N;
+    static const int kSeq[4] = {0, 0, 1, 1};
+
+    // Source origins: 2 colours for horizontal edges, 2 for vertical edges, then one interior per tile.
+    const int kSources = 4 + N * N;
+    std::vector<int> ox(kSources), oy(kSources);
+    for (int i = 0; i < kSources; ++i)
+    {
+        ox[size_t(i)] = int(Rand01(Hash(seed * 977u + uint32_t(i) * 2u)) * S);
+        oy[size_t(i)] = int(Rand01(Hash(seed * 977u + uint32_t(i) * 2u + 1u)) * S);
+    }
+    const int* ohx = ox.data();      // horizontal edges (north/south): colours 0,1 -> origins 0,1
+    const int* ohy = oy.data();
+    const int* ovx = ox.data() + 2;  // vertical edges (west/east): colours 0,1 -> origins 2,3
+    const int* ovy = oy.data() + 2;
+
+    // Edges own roughly the outer eighth of a tile (where they must match); the unique interior wins further in.
+    const double edgeBand = 0.12 * T;
+    std::vector<float> outS(size_t(S) * S * 4), outD(size_t(S) * S * 3);
+    ParallelRows(uint32_t(S), [&](uint32_t y) {
+        for (int x = 0; x < S; ++x)
+        {
+            const int tr = int(y) / T, tc = x / T, ly = int(y) % T, lx = x % T;
+            const int cn = kSeq[tr], cs = kSeq[(tr + 1) % 4], cw = kSeq[tc], ce = kSeq[(tc + 1) % 4];
+            const int tile = 4 + tr * N + tc;
+            const int px[5] = {ohx[cn] + lx, ohx[cs] + lx, ovx[cw] + lx, ovx[ce] + lx - T, ox[size_t(tile)] + lx};
+            const int py[5] = {ohy[cn] + ly, ohy[cs] + ly - T, ovy[cw] + ly, ovy[ce] + ly, oy[size_t(tile)] + ly};
+            const double d[5] = {ly + 0.5, T - ly - 0.5, lx + 0.5, T - lx - 0.5, edgeBand};
+
+            double w[5], sum = 0.0;
+            size_t idx[5];
+            for (int k = 0; k < 5; ++k)
+            {
+                idx[k] = size_t(Wrap(py[k], S)) * S + size_t(Wrap(px[k], S));
+                w[k] = std::pow(edgeBand / d[k], 8.0) * std::exp2(8.0 * stored[idx[k] * 4 + 3]);
+                sum += w[k];
+            }
+            double sum2 = 0.0;
+            for (double& wk : w)
+            {
+                wk /= sum;
+                sum2 += wk * wk;
+            }
+            const double norm = 1.0 / std::sqrt(sum2);
+            const size_t o = size_t(y) * S + x;
+            double a = 0.0;
+            for (int c = 0; c < 3; ++c)
+            {
+                double g = 0.0;
+                for (int k = 0; k < 5; ++k)
+                    g += w[k] * (stored[idx[k] * 4 + c] - 0.5);
+                float gv = Quantize(float(0.5 + g * norm)) / 255.0f;
+                outS[o * 4 + c] = gv;
+                outD[o * 3 + c] = LutLookup(lut0, c, gv);
+            }
+            for (int k = 0; k < 5; ++k)
+                a += w[k] * stored[idx[k] * 4 + 3];
+            outS[o * 4 + 3] = Quantize(float(a)) / 255.0f;
+        }
+    });
+    stored.swap(outS);
+    dec.swap(outD);
+}
+
+// Landmarks: regions whose blurred colour is far from the texture's average, measured as a z-score in the
+// decorrelated colour space. Picked greedily (strongest first) with non-maximum suppression.
+std::vector<TextureFeature> DetectLandmarks(const std::vector<float>& dec, uint32_t w, uint32_t h)
+{
+    const size_t n = size_t(w) * h;
+    const int radius = std::max(4, int(std::min(w, h) / 48));
+    std::vector<float> score(n, 0.0f);
+    for (int c = 0; c < 3; ++c)
+    {
+        std::vector<float> b(n);
+        for (size_t i = 0; i < n; ++i)
+            b[i] = dec[i * 3 + c];
+        BoxBlurWrap(b, int(w), int(h), radius);
+        BoxBlurWrap(b, int(w), int(h), radius);
+        double mean = 0.0, var = 0.0;
+        for (float v : b)
+            mean += v;
+        mean /= double(n);
+        for (float v : b)
+            var += (v - mean) * (v - mean);
+        var = std::max(var / double(n), 1e-12);
+        for (size_t i = 0; i < n; ++i)
+            score[i] += float((b[i] - mean) * (b[i] - mean) / var);
+    }
+    for (float& s : score)
+        s = std::sqrt(s);
+
+    std::vector<TextureFeature> out;
+    float first = 0.0f;
+    const int maxR = int(std::min(w, h) / 6);
+    while (out.size() < BakedTexture::kMaxLandmarks)
+    {
+        size_t best = 0;
+        for (size_t i = 1; i < n; ++i)
+            if (score[i] > score[best])
+                best = i;
+        const float peak = score[best];
+        if (peak < 2.5f || (first > 0.0f && peak < 0.55f * first))
+            break;
+        if (first == 0.0f)
+            first = peak;
+        const int px = int(best % w), py = int(best / w);
+
+        int rad = 4;
+        for (int r = 4; r < maxR; r += 2)
+        {
+            float ring = 0.0f;
+            for (int k = 0; k < 32; ++k)
+            {
+                float a = k * (6.2831853f / 32.0f);
+                int sx = Wrap(px + int(std::lround(r * std::cos(a))), int(w));
+                int sy = Wrap(py + int(std::lround(r * std::sin(a))), int(h));
+                ring += score[size_t(sy) * w + sx];
+            }
+            if (ring / 32.0f < 0.5f * peak)
+                break;
+            rad = r;
+        }
+        out.push_back({(px + 0.5f) / w, (py + 0.5f) / h, rad * 1.3f / w, peak});
+
+        const int sup = rad * 2 + radius;
+        for (int dy = -sup; dy <= sup; ++dy)
+            for (int dx = -sup; dx <= sup; ++dx)
+                if (dx * dx + dy * dy <= sup * sup)
+                    score[size_t(Wrap(py + dy, int(h))) * w + Wrap(px + dx, int(w))] = 0.0f;
+    }
+    return out;
+}
+
+// Sprites: compact connected blobs of high priority (stones), found by flood fill on the torus.
+std::vector<TextureFeature> DetectSprites(const std::vector<float>& stored, uint32_t w, uint32_t h,
+                                          const std::vector<TextureFeature>& landmarks)
+{
+    const size_t n = size_t(w) * h;
+    std::vector<uint8_t> state(n, 0); // 0 = unvisited, 1 = visited / not in mask
+    for (size_t i = 0; i < n; ++i)
+        if (stored[i * 4 + 3] <= 0.75f)
+            state[i] = 1;
+
+    const double minArea = 0.0003 * double(n), maxArea = 0.02 * double(n);
+    std::vector<TextureFeature> out;
+    std::vector<std::pair<int, int>> stack, pixels;
+    for (size_t seed = 0; seed < n; ++seed)
+    {
+        if (state[seed])
+            continue;
+        state[seed] = 1;
+        stack.assign(1, {int(seed % w), int(seed / w)});
+        pixels.clear();
+        while (!stack.empty())
+        {
+            auto [x, y] = stack.back();
+            stack.pop_back();
+            pixels.push_back({x, y});
+            const int nb[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (auto& d : nb)
+            {
+                int nx = x + d[0], ny = y + d[1];
+                size_t ni = size_t(Wrap(ny, int(h))) * w + Wrap(nx, int(w));
+                if (!state[ni])
+                {
+                    state[ni] = 1;
+                    stack.push_back({nx, ny}); // unwrapped coordinates keep the blob contiguous
+                }
+            }
+        }
+        const double area = double(pixels.size());
+        if (area < minArea || area > maxArea)
+            continue;
+        double cx = 0.0, cy = 0.0;
+        for (auto& p : pixels)
+        {
+            cx += p.first;
+            cy += p.second;
+        }
+        cx /= area;
+        cy /= area;
+        double r2 = 0.0;
+        for (auto& p : pixels)
+            r2 = std::max(r2, (p.first - cx) * (p.first - cx) + (p.second - cy) * (p.second - cy));
+        const double rmax = std::sqrt(r2) + 0.5;
+        if (area / (3.14159265 * rmax * rmax) < 0.45)
+            continue;
+        float u = float(cx + 0.5) / w, v = float(cy + 0.5) / h;
+        u -= std::floor(u);
+        v -= std::floor(v);
+        const float radius = float(rmax * 1.15) / w;
+        bool nearLandmark = false;
+        for (const auto& l : landmarks)
+            nearLandmark |= WrapDist(u, v, l.u, l.v) < l.radius + radius;
+        if (!nearLandmark)
+            out.push_back({u, v, radius, float(area)});
+    }
+    std::sort(out.begin(), out.end(), [](const TextureFeature& a, const TextureFeature& b) { return a.score > b.score; });
+    if (out.size() > BakedTexture::kMaxSprites)
+        out.resize(BakedTexture::kMaxSprites);
+    return out;
+}
+} // namespace
+
+BakedTexture BakeTexture(const SourceImage& input, const BakeOptions& options)
+{
+    // The Wang atlas needs a square texture divisible into 4x4 tiles; crop if necessary.
+    SourceImage cropped;
+    const SourceImage* srcPtr = &input;
+    if (options.layout == TextureLayout::WangAtlas &&
+        (input.width != input.height || input.width % BakedTexture::kWangTilesPerSide != 0))
+    {
+        uint32_t s = std::min(input.width, input.height) & ~(BakedTexture::kWangTilesPerSide - 1);
+        cropped.width = cropped.height = s;
+        cropped.rgba.resize(size_t(s) * s * 4);
+        for (uint32_t y = 0; y < s; ++y)
+            memcpy(&cropped.rgba[size_t(y) * s * 4], &input.rgba[size_t(y) * input.width * 4], size_t(s) * 4);
+        srcPtr = &cropped;
+    }
+    const SourceImage& src = *srcPtr;
+
     BakedTexture out;
+    out.layout = options.layout;
     const uint32_t w = src.width, h = src.height;
     const size_t n = size_t(w) * h;
 
@@ -520,10 +765,7 @@ BakedTexture BakeTexture(const SourceImage& src)
     {
         std::vector<double> q = Quantiles(channel[k]);
         for (size_t i = 0; i < n; ++i)
-        {
-            double g = InvNormalCdf(q[i]);
-            stored[i * 4 + k] = Quantize(float(0.5 + g / 6.0)) / 255.0f;
-        }
+            stored[i * 4 + k] = Quantize(float(0.5 + InvNormalCdf(q[i]) / 6.0)) / 255.0f;
     }
 
     // 4. Priority channel: luminance minus its local average, rank-normalised to a uniform [0,1].
@@ -542,13 +784,30 @@ BakedTexture BakeTexture(const SourceImage& src)
             stored[i * 4 + 3] = Quantize(float(q[i])) / 255.0f;
     }
 
-    // 5. Mip chain + per-mip inverse LUT.
+    // 5. Optional re-layout into a Wang tile atlas (still one texture of the same size).
+    if (options.layout == TextureLayout::WangAtlas)
+    {
+        std::vector<uint8_t> q(n * 4);
+        for (size_t i = 0; i < n * 4; ++i)
+            q[i] = Quantize(stored[i]);
+        std::vector<float> lut0(BakedTexture::kLutSize * 4, 0.0f);
+        for (int k = 0; k < 3; ++k)
+            BuildLutChannel(q, dec, n, k, lut0.data());
+        BuildWangAtlas(stored, dec, w, lut0.data(), options.seed);
+    }
+
+    // 6. Content analysis on the final layout.
+    out.landmarks = DetectLandmarks(dec, w, h);
+    out.sprites = DetectSprites(stored, w, h, out.landmarks);
+
+    // 7. Mip chain + per-mip inverse LUT + per-mip statistics.
     out.width = w;
     out.height = h;
     out.mipCount = 1;
     for (uint32_t s = std::max(w, h); s > 1; s >>= 1)
         out.mipCount++;
     out.lut.assign(size_t(out.mipCount) * BakedTexture::kLutSize * 4, 0.0f);
+    out.mipStd.assign(size_t(out.mipCount) * 4, 0.0f);
 
     uint32_t mw = w, mh = h;
     for (uint32_t level = 0; level < out.mipCount; ++level)
@@ -559,6 +818,18 @@ BakedTexture BakeTexture(const SourceImage& src)
             q[i] = Quantize(stored[i]);
         for (int k = 0; k < 3; ++k)
             BuildLutChannel(q, dec, mn, k, &out.lut[size_t(level) * BakedTexture::kLutSize * 4]);
+        for (int c = 0; c < 4; ++c)
+        {
+            double s = 0.0, s2 = 0.0;
+            for (size_t i = 0; i < mn; ++i)
+            {
+                double v = q[i * 4 + c] / 255.0;
+                s += v;
+                s2 += v * v;
+            }
+            s /= double(mn);
+            out.mipStd[level * 4 + c] = float(std::sqrt(std::max(0.0, s2 / double(mn) - s * s)));
+        }
 
         out.mips.push_back(std::move(q));
         out.mipWidths.push_back(mw);
