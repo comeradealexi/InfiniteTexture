@@ -319,10 +319,20 @@ void Demo::RunSuite(const fs::path& dir)
 {
     fs::create_directories(dir);
     m_vsync = false;
-    if (m_library.empty())
+    if (std::none_of(m_library.begin(), m_library.end(), [](const LibraryTexture& t) { return !t.generated; }))
+        fprintf(stderr, "No downloaded textures in %ls (run tools/fetch_textures.ps1): only the generated tests\n",
+                m_textureDir.c_str());
+
+    // What was measured: one line per texture, for the README tables.
+    FILE* info = nullptr;
+    _wfopen_s(&info, (dir / "textures.tsv").c_str(), L"w");
+    if (info)
     {
-        fprintf(stderr, "No texture library in %ls - run tools/fetch_textures.ps1 first\n", m_textureDir.c_str());
-        return;
+        fprintf(info, "texture\tmetres\tauthor\tgenerated\tmax_rotation\tflip180\tnote\n");
+        for (const LibraryTexture& t : m_library)
+            fprintf(info, "%s\t%.2f\t%s\t%d\t%.0f\t%d\t%s\n", t.id.c_str(), t.metres, t.author.c_str(), int(t.generated),
+                    t.maxRotation, int(t.flip180), t.note.c_str());
+        fclose(info);
     }
     FILE* f = nullptr;
     _wfopen_s(&f, (dir / "suite.tsv").c_str(), L"w");
@@ -346,6 +356,9 @@ void Demo::RunSuite(const fs::path& dir)
         std::vector<Shot> shots = {
             {"naive_mid", "01_naive", 1, nullptr},
             {"priority_mid", "05_priority", 1, nullptr},
+            {"naive_ground", "01_naive", 0, nullptr}, // close-ups: one per family of technique
+            {"hex_ground", "04_hex_histogram", 0, nullptr},
+            {"wang_ground", "08_wang", 0, nullptr},
             {"everything_ground", "09_everything", 0, nullptr},
             {"everything_mid", "09_everything", 1, nullptr},
             {"split_mid", "09_everything", 1, [](Settings& s) { s.split = true; }}, // naive left, everything right

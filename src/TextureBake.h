@@ -21,6 +21,11 @@ struct SourceImage
 // (a dark stain and a pale boulder) so that repetition is easy to spot.
 SourceImage GenerateProceduralGround(uint32_t size);
 
+// Generated stress tests, each aimed at one weakness (see GeneratedTextures in TextureLibrary.cpp for the list):
+// synthetic_red_dot, synthetic_arrows, synthetic_two_materials, synthetic_white_noise. Tileable. Returns an empty
+// image for an unknown id.
+SourceImage GenerateTestTexture(const std::string& id, uint32_t size);
+
 bool LoadImageWIC(const std::wstring& path, SourceImage& out, std::string& error);
 bool SavePngWIC(const std::wstring& path, uint32_t width, uint32_t height, const uint8_t* rgba, uint32_t rowPitch);
 

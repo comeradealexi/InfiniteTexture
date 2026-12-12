@@ -836,13 +836,15 @@ bool Demo::SelectLibraryTexture(int index)
     else
     {
         const LibraryTexture& t = m_library[size_t(index)];
-        if (!LoadImageWIC((m_textureDir / t.file).wstring(), img, err))
+        if (t.generated)
+            img = GenerateTestTexture(t.id, 1024);
+        else if (!LoadImageWIC((m_textureDir / t.file).wstring(), img, err))
         {
             m_loadError = err;
             return false;
         }
         m_sourceName = t.id;
-        m_settings.tileSize = t.metres; // real-world size from Poly Haven
+        m_settings.tileSize = t.metres; // real-world size (from Poly Haven for downloaded textures)
     }
     m_source = std::move(img);
     m_libraryIndex = index;

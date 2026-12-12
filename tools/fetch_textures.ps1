@@ -4,8 +4,8 @@
 # Only the diffuse (colour) map of each material is fetched: the demo's rule is ONE texture per material.
 # Each texture was picked to stress a different scenario; the note is shown in the GUI.
 #
-#   powershell -ExecutionPolicy Bypass -File tools\fetch_textures.ps1               # 1k (~15 MB total)
-#   powershell -ExecutionPolicy Bypass -File tools\fetch_textures.ps1 -Resolution 2k  # 2k (~55 MB, slower bake)
+#   powershell -ExecutionPolicy Bypass -File tools\fetch_textures.ps1               # 1k (~25 MB total)
+#   powershell -ExecutionPolicy Bypass -File tools\fetch_textures.ps1 -Resolution 2k  # 2k (~90 MB, slower bake)
 
 param(
     [ValidateSet('1k', '2k')]
@@ -41,7 +41,23 @@ $suite = @(
     @('concrete_floor_worn_001',      3.0,  'Dimitrios Savva, Rico Cilliers', 'Worn industrial floor: large soft stains. Landmark control and self macro.', 'any'),
     @('cobblestone_floor_01',         1.0,  'Rob Tuytel',  'Structured cobbles: blending cuts stones in half. A failure case for hex blending.', 'any'),
     @('herringbone_brick',            1.8,  'Rob Tuytel',  'Strict pattern: every stochastic method breaks it. Shows where these techniques stop.', 'flip'),
-    @('old_wood_floor',               3.0,  'Guillaume Monsergent', 'Indoor planks: long directional structure, so cells only flip by 180 degrees. Compare with Wang tiles.', 'flip')
+    @('old_wood_floor',               3.0,  'Guillaume Monsergent', 'Indoor planks: long directional structure, so cells only flip by 180 degrees. Compare with Wang tiles.', 'flip'),
+    # Stress test: regular patterns, where offsets, blending and rotation should fail
+    @('hexagonal_concrete_paving',    1.6,  'Stephan Seeliger', 'Hexagonal pavers under hex tiling: cell borders cut the pavers. Only the Wang tiles keep them whole.', 'none'),
+    @('checkered_pavement_tiles',     2.0,  'Amal Kumar',  'A strict checkerboard, the worst possible input: any offset breaks the pattern.', 'flip'),
+    @('metal_grate_rusty',            0.5,  'Rob Tuytel, Dimitrios Savva', 'A regular grate under irregular rust: the rust should blend, the grate cannot.', 'flip'),
+    @('marble_mosaic_tiles',          2.0,  'Amal Kumar',  'Small mosaic tiles of varying colour: structured, but every tile is different.', 'flip'),
+    # Stress test: unusual colour, and almost no features
+    @('multicolored_pebble_floor',    2.0,  'Dimitrios Savva', 'Pebbles of many different hues: blending must not invent colours that are not in the texture.', 'any'),
+    @('moon_01',                      3.1,  'Greg Zaal, Rico Cilliers, Jenelle van Heerden, Dario Barresi', 'Lunar dust: almost uniform in colour (the craters are only in the height map), so faint shading is all that can repeat.', 'any'),
+    @('cracked_red_ground',           2.0,  'Amal Kumar',  'Red-brown ground with fine, connected cracks, which blending cuts.', 'any'),
+    # Stress test: long, connected features
+    @('roots',                        1.67, 'Dario Barresi, Dimitrios Savva', 'Long, tangled roots: every cell border breaks them. The hardest case for priority blending.', 'any'),
+    @('road_damaged',                 2.2,  'Dimitrios Savva', 'Asphalt with potholes and patches: large unique features for landmark control.', 'any'),
+    @('rusty_corrugated_iron',        2.0,  'Charlotte Baglioni', 'Corrugated sheet: strong ridges in one direction, so cells only flip by 180 degrees.', 'flip'),
+    # Stress test: very fine or very large scale
+    @('terrazzo_tiles',               2.0,  'Amal Kumar',  'Fine speckles with faint grout lines: easy to wash out, so it tests the detail score. Flips only, for the grout.', 'flip'),
+    @('aerial_sand',                  15.0, 'Rob Tuytel',  'Sand from above with vehicle tracks running one way: small rotations and flips keep them parallel.', 'small+flip')
 )
 
 $root = Split-Path -Parent $PSScriptRoot

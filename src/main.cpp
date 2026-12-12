@@ -3,7 +3,7 @@
 // Usage:
 //   InfiniteTexture.exe [image.png|jpg]       use your own (ideally tileable) texture instead of the procedural one
 //   InfiniteTexture.exe --capture <dir>       render every preset to PNGs + GPU timings + repetition scores, exit
-//   InfiniteTexture.exe --suite <dir>         repetition score of every preset on every texture in textures/
+//   InfiniteTexture.exe --suite <dir>         scores of every preset on every texture in the library
 //   InfiniteTexture.exe --measure [image]     print the scores of every preset for one texture, exit
 //
 // Everything is controlled from the GUI panel; see README.md for the techniques.

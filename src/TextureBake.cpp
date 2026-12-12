@@ -453,6 +453,93 @@ SourceImage GenerateProceduralGround(uint32_t size)
     return img;
 }
 
+// Generated stress tests. Each targets one weakness of the techniques; all of them tile.
+SourceImage GenerateTestTexture(const std::string& id, uint32_t size)
+{
+    SourceImage img;
+    // colour(u, v) for a texel centre, in sRGB.
+    auto fill = [&](auto colour) {
+        img.width = img.height = size;
+        img.rgba.resize(size_t(size) * size * 4);
+        ParallelRows(size, [&](uint32_t y) {
+            for (uint32_t x = 0; x < size; ++x)
+            {
+                const F3 col = colour(x, y, (x + 0.5f) / size, (y + 0.5f) / size);
+                uint8_t* px = &img.rgba[(size_t(y) * size + x) * 4];
+                px[0] = Quantize(col.r);
+                px[1] = Quantize(col.g);
+                px[2] = Quantize(col.b);
+                px[3] = 255;
+            }
+        });
+    };
+
+    if (id == "synthetic_red_dot")
+    {
+        // Grey noise with a single red dot: one perfect landmark, and nothing else to remember.
+        fill([&](uint32_t, uint32_t, float u, float v) {
+            const float g = 0.42f + 0.22f * (Fbm(u, v, 8, 6, 11) - 0.5f) + 0.06f * (ValueNoise(u, v, 512, 12) - 0.5f);
+            const float dot = 1.0f - Smoothstep(0.026f, 0.030f, WrapDist(u, v, 0.31f, 0.62f));
+            return Lerp(F3{g, g, g}, F3{0.80f, 0.08f, 0.06f}, dot);
+        });
+    }
+    else if (id == "synthetic_arrows")
+    {
+        // Six yellow arrows, all pointing east (+u), on pale concrete-like noise.
+        auto inArrow = [](float du, float dv, float length) {
+            const float x = du / length, y = std::fabs(dv) / length; // arrow from x = -0.5 (tail) to 0.5 (tip)
+            const bool shaft = x >= -0.5f && x <= 0.15f && y <= 0.07f;
+            const bool head = x >= 0.15f && x <= 0.5f && y <= 0.22f * (0.5f - x) / 0.35f;
+            return shaft || head;
+        };
+        fill([&](uint32_t, uint32_t, float u, float v) {
+            const float g = 0.62f + 0.12f * (Fbm(u, v, 8, 6, 21) - 0.5f);
+            F3 col{g, g * 0.98f, g * 0.94f};
+            float cover = 0.0f; // 4x4 supersampling for clean edges
+            for (int sy = 0; sy < 4; ++sy)
+                for (int sx = 0; sx < 4; ++sx)
+                {
+                    const float su = u + (sx - 1.5f) / (4.0f * size), sv = v + (sy - 1.5f) / (4.0f * size);
+                    bool hit = false;
+                    for (int i = 0; i < 6 && !hit; ++i)
+                    {
+                        const float cu = (float(i % 3) + 0.5f) / 3.0f + 0.04f * (Rand01(Hash(uint32_t(i) * 2u + 1u)) - 0.5f);
+                        const float cv = (float(i / 3) + 0.5f) / 2.0f + 0.08f * (Rand01(Hash(uint32_t(i) * 2u + 2u)) - 0.5f);
+                        float du = su - cu, dv = sv - cv;
+                        du -= std::round(du);
+                        dv -= std::round(dv);
+                        hit = inArrow(du, dv, 0.2f);
+                    }
+                    cover += hit ? 1.0f / 16.0f : 0.0f;
+                }
+            return Lerp(col, F3{0.88f, 0.70f, 0.10f}, cover);
+        });
+    }
+    else if (id == "synthetic_two_materials")
+    {
+        // Grass on one half, sand on the other, split by a wavy boundary (two boundaries, so that it tiles).
+        fill([&](uint32_t, uint32_t, float u, float v) {
+            const float w = u + 0.06f * (Fbm(u, v, 4, 4, 31) - 0.5f);
+            const float f = w - std::floor(w);
+            const float sand = Smoothstep(0.24f, 0.26f, f) * (1.0f - Smoothstep(0.74f, 0.76f, f));
+            const float blades = ValueNoise(u, v, 512, 32);
+            const F3 grass = Lerp(F3{0.16f, 0.26f, 0.07f}, F3{0.36f, 0.50f, 0.16f},
+                                  0.5f * Fbm(u, v, 16, 4, 33) + 0.5f * blades);
+            const F3 sandCol = F3{0.70f, 0.60f, 0.44f} * (0.88f + 0.2f * Fbm(u, v, 32, 4, 34) + 0.06f * blades);
+            return Lerp(grass, sandCol, sand);
+        });
+    }
+    else if (id == "synthetic_white_noise")
+    {
+        // Every texel independent: no structure at all, so only an exact repeat correlates.
+        fill([&](uint32_t x, uint32_t y, float, float) {
+            const float g = Rand01(Hash3(int(x), int(y), 41));
+            return F3{g, g, g};
+        });
+    }
+    return img;
+}
+
 // ==================================================================================================== bake
 namespace
 {

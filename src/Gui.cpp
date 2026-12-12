@@ -99,16 +99,19 @@ void Demo::DrawGui()
             m_library = LoadLibrary(m_textureDir);
             m_libraryIndex = -1;
         }
-        if (m_library.empty())
-            ImGui::TextWrapped("No texture library yet. Run tools/fetch_textures.ps1 to download the CC0 test suite "
-                               "from polyhaven.com, then press Rescan.");
-        else if (m_libraryIndex >= 0)
+        if (std::none_of(m_library.begin(), m_library.end(), [](const LibraryTexture& t) { return !t.generated; }))
+            ImGui::TextWrapped("Only the generated tests so far. Run tools/fetch_textures.ps1 to download the CC0 "
+                               "test suite from polyhaven.com, then press Rescan.");
+        if (m_libraryIndex >= 0)
         {
             const LibraryTexture& t = m_library[size_t(m_libraryIndex)];
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.5f, 1.0f));
             ImGui::TextWrapped("%s", t.note.c_str());
             ImGui::PopStyleColor();
-            ImGui::TextDisabled("by %s, CC0 (polyhaven.com), %.2f m real-world size", t.author.c_str(), t.metres);
+            if (t.generated)
+                ImGui::TextDisabled("%s, %.2f m per repeat", t.author.c_str(), t.metres);
+            else
+                ImGui::TextDisabled("by %s, CC0 (polyhaven.com), %.2f m real-world size", t.author.c_str(), t.metres);
         }
         ImGui::SetNextItemWidth(-80 * scale);
         ImGui::InputTextWithHint("##path", "path to a tileable .png/.jpg", m_pathInput, sizeof(m_pathInput));
