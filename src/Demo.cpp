@@ -452,13 +452,18 @@ void Demo::InitImGui()
 void Demo::EnsureBake()
 {
     const int layout = int(m_settings.layout);
+    if (m_settings.layout == TextureLayout::WangAtlas && m_bakedWangMatch != m_settings.wangMatchPattern)
+        m_bakeValid[layout] = false;
     if (!m_bakeValid[layout])
     {
         auto t0 = std::chrono::steady_clock::now();
         BakeOptions opt;
         opt.layout = m_settings.layout;
+        opt.wangMatchPattern = m_settings.wangMatchPattern;
         m_bakes[layout] = BakeTexture(m_source, opt);
         m_bakeValid[layout] = true;
+        if (m_settings.layout == TextureLayout::WangAtlas)
+            m_bakedWangMatch = m_settings.wangMatchPattern;
         m_lastBakeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         const BakedTexture& b = m_bakes[layout];
         printf("Baked %s layout: %ux%u, %u mips, %zu KB LUT, %zu landmarks, %zu sprites in %.0f ms\n",
@@ -566,6 +571,7 @@ void Demo::UploadBaked(const BakedTexture& baked)
     for (uint32_t i = 0; i < 4; ++i)
         fc.wangTile[i] = {baked.wangTileForCorners[i * 4 + 0], baked.wangTileForCorners[i * 4 + 1],
                           baked.wangTileForCorners[i * 4 + 2], baked.wangTileForCorners[i * 4 + 3]};
+    fc.wangTiles = {1.0f / baked.wangTileUv[0], 1.0f / baked.wangTileUv[1]};
     memcpy(m_featuresPtr, &fc, sizeof(fc));
 }
 
@@ -905,11 +911,49 @@ void Demo::UpdateCamera(float dt)
     m_camera.pos.y = std::max(m_camera.pos.y, 0.2f);
 }
 
+void Demo::StepLibrary(int direction)
+{
+    // -1 is the procedural ground, then every library entry.
+    const int count = int(m_library.size()) + 1;
+    const int next = ((m_libraryIndex + 1 + direction) % count + count) % count - 1;
+    SelectLibraryTexture(next);
+}
+
+// The shortcut list shown in the panel is kShortcuts in Gui.cpp: keep the two in step.
 void Demo::OnKey(WPARAM key)
 {
     Settings& s = m_settings;
-    if (key >= '1' && key <= '9') // the presets without TAA; the TAA modes are in the GUI
+    const bool shift = GetKeyState(VK_SHIFT) < 0;
+    if (shift && (key == '1' || key == '2')) // the TAA modes
+    {
+        const int preset = FindPreset(key == '1' ? "t1_stochastic" : "t2_everything");
+        if (preset >= 0)
+            ApplyPreset(preset);
+    }
+    else if (key >= '1' && key <= '9') // the presets without TAA
         ApplyPreset(int(key - '1'));
+    else if (key == VK_OEM_4) // [
+        StepLibrary(-1);
+    else if (key == VK_OEM_6) // ]
+        StepLibrary(+1);
+    else if (key == 'R') // any angle -> 15 degrees -> none
+        s.maxRotation = s.maxRotation > 15.0f ? 15.0f : (s.maxRotation > 0.0f ? 0.0f : 180.0f);
+    else if (key == 'F')
+        s.flip180 = !s.flip180;
+    else if (key == 'L')
+        s.lighting = !s.lighting;
+    else if (key == 'P')
+        s.parallax = !s.parallax;
+    else if (key == 'K')
+        s.landmarks = !s.landmarks;
+    else if (key == 'B')
+        s.bombing = !s.bombing;
+    else if (key == 'M')
+        s.macro = (s.macro + 1) % int(std::size(kMacroNames));
+    else if (key == VK_SPACE)
+        m_pendingMeasureCurrent = true;
+    else if (key == 'H')
+        m_showGui = !m_showGui;
     else if (key == VK_TAB)
         s.split = !s.split;
     else if (key == 'G')
@@ -1062,7 +1106,8 @@ void Demo::Run()
         ImGui_ImplDX12_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
-        DrawGui();
+        if (m_showGui)
+            DrawGui();
         ImGui::Render();
         Render(false, true);
 

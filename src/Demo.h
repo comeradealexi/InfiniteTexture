@@ -64,6 +64,14 @@ enum RtvSlot : UINT
     RtvCount = 8,
 };
 
+// One line of the keyboard shortcut list shown in the panel (Gui.cpp).
+struct ShortcutHelp
+{
+    const char* keys;
+    const char* action;
+};
+extern const ShortcutHelp kShortcuts[20];
+
 // One line of the measurement table (see Metrics.h).
 struct MeasureRow
 {
@@ -110,6 +118,7 @@ private:
     void MeasureAllPresets();
     void RenderFrames(int count);
     bool SelectLibraryTexture(int index);
+    void StepLibrary(int direction); // previous / next texture, procedural ground included
 
     HWND m_hwnd = nullptr;
     uint32_t m_width = 0, m_height = 0;
@@ -157,6 +166,7 @@ private:
     std::string m_sourceName;
     BakedTexture m_bakes[2];
     bool m_bakeValid[2] = {};
+    bool m_bakedWangMatch = true; // the wangMatchPattern setting the Wang atlas was baked with
     int m_uploadedLayout = -1;
     double m_lastBakeMs = 0.0;
     char m_pathInput[512] = {};
@@ -179,4 +189,5 @@ private:
     fs::path m_textureDir;
     std::vector<LibraryTexture> m_library;
     int m_libraryIndex = -1; // -1 = procedural / command line
+    bool m_showGui = true;   // H hides the panel, for an unobstructed view
 };

@@ -363,6 +363,10 @@ void Demo::RunSuite(const fs::path& dir)
             {"everything_mid", "09_everything", 1, nullptr},
             {"split_mid", "09_everything", 1, [](Settings& s) { s.split = true; }}, // naive left, everything right
         };
+        m_settings.layout = TextureLayout::Original;
+        EnsureBake();
+        if (m_bakes[0].pattern.Found()) // a regular pattern: Wang tiles without matching it, for comparison
+            shots.push_back({"wang_unmatched_ground", "08_wang", 0, [](Settings& s) { s.wangMatchPattern = false; }});
         if (limitedRotation) // what the texture's rotation limit is protecting against
             shots.push_back({"anyrotation_mid", "09_everything", 1, [](Settings& s) {
                                  s.maxRotation = 180.0f;

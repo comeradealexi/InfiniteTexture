@@ -131,8 +131,7 @@ struct FeatureConstants
     uint4  wangTile[4];              // Wang corner code (0..15) -> tile index in the atlas, 4 per element
     uint   landmarkCount;
     uint   spriteCount;
-    uint   pad3;
-    uint   pad4;
+    float2 wangTiles;                // Wang tiles per texture repeat along u and v: 4, or fitted to a regular pattern
 };
 
 // TAA resolve (register b0 of Resolve.hlsl).

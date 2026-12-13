@@ -40,7 +40,8 @@ cmake --build build --config Release
 
 The demo starts on preset 9 ("Everything", no TAA) with a procedural texture generated at startup. To try real
 textures, download the test suite (32 CC0 textures from [Poly Haven](https://polyhaven.com), about 25 MB) and
-pick one from **Library** in the GUI. Four generated stress tests are in the list even without the download.
+pick one under **Texture** at the top of the panel, or step through them with `[` and `]`. Four generated stress
+tests are in the list even without the download.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\fetch_textures.ps1
@@ -52,20 +53,36 @@ You can also pass any tileable image on the command line: `InfiniteTexture.exe p
 
 ### Controls
 
-Everything is in the GUI panel. These are the keyboard shortcuts:
+The panel is ordered by what you need most: the texture and the presets at the top, then the tools to compare
+(split screen, overlay, debug views, cameras), the tiling settings, and the optional techniques. Their collapsed
+headers say whether each one is on. Below them are the measurements and an *Advanced* section with the bake
+details, loading your own image, and display settings. Hover over a (?) for an explanation. Keyboard shortcuts
+are listed in the panel too:
 
 | Key | Action |
 |---|---|
-| `1`–`9` | presets 1–9 (the steps of this tutorial). The TAA modes are buttons in the GUI. |
+| `1`–`9` | presets 1–9 (the steps of this tutorial), none of which uses TAA |
+| `Shift`+`1`, `Shift`+`2` | the TAA modes T1 and T2 |
+| `[` `]` | previous / next texture in the library |
 | `Tab` | split screen: the naive repeat on the left, the current settings on the right (drag the divider) |
 | `G` | cell overlay: cells tinted by their random transform, cell borders, bombed stones in white |
 | `V` | cycle the view: final, raw stored data, height, normals, landmark highlight, cell borders |
-| `T` | toggle TAA (off unless you turn it on) |
+| `R` | cycle the rotation limit: any angle, ±15°, none |
+| `F` | random 180° flips on / off |
+| `L` | height-based lighting on / off |
+| `P` | parallax occlusion mapping on / off |
+| `K` | landmark control on / off |
+| `B` | texture bombing on / off |
+| `M` | cycle macro variation: off, noise, self |
+| `T` | TAA on / off (off unless you turn it on) |
+| `Space` | measure the current settings |
 | `W` `A` `S` `D`, `Q` `E` | move (`Shift` is faster, the mouse wheel sets the speed); hold the right mouse button to look |
 | `F1`–`F4` | cameras: ground, mid, aerial, top-down |
+| `H` | hide / show the panel |
 | `F5` | recompile the shaders (they are compiled at runtime from `shaders/`) |
+| `Esc` | quit |
 
-The panel shows the GPU time of each pass (ground, TAA resolve, UI) from timestamp queries.
+The panel shows the GPU time of each pass (ground, TAA resolve, UI) from timestamp queries, under *Advanced*.
 
 ### Command line
 
@@ -199,8 +216,8 @@ drier, darker, greener or stonier. The eye reads perfect uniformity as "a textur
 
 ## Step 8: Wang corner tiles inside the same texture
 
-A completely different approach, offered as an alternative **layout** of the same texture (the GUI's *Layout*
-option). The bake re-synthesises the source into **16 corner tiles** (Lagae & Dutré 2006) packed 4×4 (image 4
+A completely different approach, and an alternative **layout** of the same texture: choosing *Wang tiles* as
+the tiling method re-bakes it. The bake re-synthesises the source into **16 corner tiles** (Lagae & Dutré 2006) packed 4×4 (image 4
 of the bake). Every tile corner has one of two colours, and the 16 tiles are the 16 combinations of four corner
 colours. They are packed along a 4×4 binary torus in which every 2×2 window is different, so neighbouring tiles
 in the atlas share their corners and the atlas itself still tiles.
@@ -238,6 +255,31 @@ The result scores 0.20 on repetition, down from 0.27 for the edge-coloured versi
 with no measurable seams (1.09). It is still a lattice: 16 tiles of 1 m on a fixed grid repeat often, and the
 metric can see it. Even tiles that shared nothing at all would score about 0.18 from this camera. More corner
 colours would give more tiles, but each would be smaller in the same texture.
+
+### Regular patterns: tiles in whole periods
+
+A checkerboard, a grate or hexagonal pavers break at every Wang tile border if the tile's source regions start
+at arbitrary positions: each region is in a different phase of the pattern. So the bake first looks for a
+regular pattern. It correlates the texture's high-passed luminance with itself, shifted along each axis, and
+looks for a peak that rises well above the dip before it: any texture correlates over short shifts, but only a
+pattern correlates again a period later. Since the texture tiles, the period is rounded so that it divides the
+texture a whole number of times. On the test suite the five regular patterns peak at 0.32–0.91 and every other
+texture stays at or below 0.30, so the threshold sits there.
+
+When the bake finds a period, two things change:
+
+* every source region starts at a **whole number of periods**, so all nine regions of a tile are in phase and
+  blend into the same pattern;
+* a tile spans a **whole number of periods** (as close to a quarter of the texture as possible), so the phase also
+  carries on into the next tile. The tile is still stored in a quarter of the texture, resampled by the ratio,
+  and the shader is told the tile's size along each axis.
+
+Only the irregular part of the texture (stains, wear, colour) then varies from tile to tile. Ground textures
+without a pattern are unaffected and bake exactly as before. The panel shows the detected period, and *Match the
+pattern period* turns this off for comparison. `checkered_pavement_tiles` and `hexagonal_concrete_paving`,
+without and with matching:
+
+![](docs/images/wang_pattern_match.jpg)
 
 ## Step 9: control the landmarks
 
@@ -554,10 +596,10 @@ Top-down repetition score of every preset on every texture (0.15 and above in bo
 | `cobblestone_floor_01` | **0.99** | 0.11 | 0.07 | 0.08 | 0.06 | 0.06 | 0.06 | **0.20** | 0.05 | 0.07 | 0.07 |
 | `herringbone_brick` | **0.98** | 0.12 | 0.06 | 0.06 | 0.05 | 0.05 | 0.06 | **0.26** | 0.06 | 0.08 | 0.07 |
 | `old_wood_floor` | **0.99** | **0.20** | **0.17** | **0.18** | 0.11 | 0.11 | 0.11 | **0.26** | 0.09 | 0.14 | 0.11 |
-| `hexagonal_concrete_paving` | **0.99** | **0.53** | **0.40** | **0.40** | **0.26** | **0.26** | **0.26** | **0.23** | **0.25** | **0.25** | **0.28** |
-| `checkered_pavement_tiles` | **0.99** | **0.60** | **0.55** | **0.53** | **0.39** | **0.39** | **0.39** | **0.22** | **0.36** | **0.40** | **0.41** |
-| `metal_grate_rusty` | **0.96** | **0.38** | **0.33** | **0.33** | **0.22** | **0.22** | **0.22** | **0.23** | **0.22** | **0.17** | **0.24** |
-| `marble_mosaic_tiles` | **0.98** | **0.36** | **0.30** | **0.31** | **0.22** | **0.22** | **0.22** | **0.24** | **0.19** | **0.31** | **0.30** |
+| `hexagonal_concrete_paving` | **0.99** | **0.53** | **0.40** | **0.40** | **0.26** | **0.26** | **0.26** | **0.81** | **0.25** | **0.25** | **0.27** |
+| `checkered_pavement_tiles` | **0.99** | **0.60** | **0.55** | **0.53** | **0.39** | **0.39** | **0.39** | **0.95** | **0.36** | **0.40** | **0.41** |
+| `metal_grate_rusty` | **0.96** | **0.38** | **0.33** | **0.33** | **0.22** | **0.22** | **0.22** | **0.63** | **0.22** | **0.18** | **0.22** |
+| `marble_mosaic_tiles` | **0.98** | **0.36** | **0.30** | **0.31** | **0.22** | **0.22** | **0.22** | **0.74** | **0.19** | **0.31** | **0.30** |
 | `multicolored_pebble_floor` | **0.97** | 0.06 | 0.03 | 0.03 | 0.03 | 0.03 | 0.03 | **0.24** | 0.02 | 0.04 | 0.04 |
 | `moon_01` | **0.96** | 0.06 | 0.05 | 0.05 | 0.06 | 0.06 | 0.06 | 0.15 | 0.03 | 0.06 | 0.05 |
 | `cracked_red_ground` | **0.98** | 0.06 | 0.04 | 0.04 | 0.04 | 0.04 | 0.04 | **0.25** | 0.02 | 0.07 | 0.04 |
@@ -568,24 +610,24 @@ Top-down repetition score of every preset on every texture (0.15 and above in bo
 | `aerial_sand` | **0.98** | 0.07 | 0.06 | 0.06 | 0.06 | 0.06 | 0.06 | **0.18** | 0.05 | 0.08 | 0.08 |
 | `synthetic_red_dot` | **1.00** | 0.07 | 0.08 | 0.07 | 0.07 | 0.07 | 0.07 | **0.26** | 0.06 | 0.09 | 0.08 |
 | `synthetic_arrows` | **0.99** | 0.06 | 0.04 | 0.05 | 0.04 | 0.04 | 0.05 | **0.20** | 0.04 | 0.07 | 0.06 |
-| `synthetic_two_materials` | **1.00** | 0.09 | 0.07 | 0.05 | 0.07 | 0.07 | 0.06 | **0.21** | 0.05 | 0.08 | 0.07 |
+| `synthetic_two_materials` | **1.00** | 0.09 | 0.07 | 0.05 | 0.07 | 0.07 | 0.06 | **0.21** | 0.05 | 0.09 | 0.07 |
 | `synthetic_white_noise` | **0.96** | 0.05 | 0.03 | 0.03 | 0.02 | 0.02 | 0.02 | **0.23** | 0.03 | 0.04 | 0.04 |
 
 The median of every score over the 20 ordinary textures (the stress tests have their own section below):
 
 | Preset | Repetition | Seams | Detail | GPU ms |
 |---|---:|---:|---:|---:|
-| 1 Naive | 0.99 | 1.00 | 1.00 | 0.14 |
-| 2 Random cells | 0.06 | 1.36 | 1.01 | 0.16 |
-| 3 Hex linear | 0.04 | 1.00 | 0.71 | 0.31 |
-| 4 Hex histogram | 0.04 | 1.00 | 1.00 | 0.25 |
-| 5 + Priority | 0.05 | 1.06 | 1.01 | 0.25 |
-| 6 + Macro (noise) | 0.05 | 1.06 | 1.01 | 0.39 |
-| 7 + Macro (self) | 0.05 | 1.07 | 1.03 | 0.31 |
-| 8 Wang tiles | 0.22 | 1.06 | 1.04 | 0.17 |
-| 9 Everything | 0.04 | 1.02 | 0.82 | 0.66 |
-| T1 Stochastic | 0.07 | 1.21 | 0.72 | 0.29 |
-| T2 Everything + TAA | 0.06 | 1.03 | 0.59 | 0.66 |
+| 1 Naive | 0.99 | 1.00 | 1.00 | 0.12 |
+| 2 Random cells | 0.06 | 1.36 | 1.01 | 0.14 |
+| 3 Hex linear | 0.04 | 1.00 | 0.71 | 0.26 |
+| 4 Hex histogram | 0.04 | 1.00 | 1.00 | 0.21 |
+| 5 + Priority | 0.05 | 1.06 | 1.01 | 0.21 |
+| 6 + Macro (noise) | 0.05 | 1.06 | 1.01 | 0.32 |
+| 7 + Macro (self) | 0.05 | 1.07 | 1.03 | 0.26 |
+| 8 Wang tiles | 0.22 | 1.06 | 1.04 | 0.14 |
+| 9 Everything | 0.04 | 1.02 | 0.82 | 0.53 |
+| T1 Stochastic | 0.07 | 1.21 | 0.72 | 0.24 |
+| T2 Everything + TAA | 0.06 | 1.03 | 0.59 | 0.53 |
 
 What the suite shows:
 
@@ -612,12 +654,12 @@ generated tests:
 
 ![](docs/images/stress_tests.jpg)
 
-* **Regular patterns defeat every technique.** On the checkerboard (top row) hex blending offsets and cuts the
-  squares, Wang tiles break the pattern along their tile borders, and preset 9 adds rotation and lifted squares on
-  top. The metric cannot judge these textures either: the pattern's own period counts as repetition, so every
-  stochastic preset scores 0.17–0.55 on the five regular patterns, and free rotation scores best
-  (`checkered_pavement_tiles` 0.08) precisely because it destroys the grid. A regular pattern needs a pattern-aware
-  method instead, such as offsets snapped to the pattern's period or Wang tiles whose size is a multiple of it.
+* **Regular patterns defeat every technique that offsets or blends.** On the checkerboard (top row) hex blending
+  offsets and cuts the squares, and preset 9 adds rotation and lifted squares on top. Wang tiles matched to the
+  pattern (step 8) keep the checkerboard whole and only vary its wear. The metrics cannot judge these textures:
+  the pattern's own period counts as repetition, and its edges as seams. So the intact checkerboard scores
+  0.95 with Wang tiles, the stochastic presets score 0.18–0.55 on the five regular patterns, and free
+  rotation scores best (`checkered_pavement_tiles` 0.08) precisely because it destroys the grid.
 * **`synthetic_red_dot`** (second row): the hex blend keeps every dot but leaves faded half-dots where cells
   overlap. Preset 9 hides most dots through landmark control; the few it keeps turn into small pits, because the
   height used for lighting comes from luminance and red is dark. On this flat grey texture the Wang tile grid shows
@@ -679,8 +721,9 @@ The Dear ImGui font atlas is a texture too, but it belongs to the UI, not to the
 # Limitations and ideas
 
 * **Structured textures** (bricks, cobbles, planks) cannot take random offsets, rotations or blends; see
-  `herringbone_brick` and `cobblestone_floor_01` in the gallery. Wang tiles are the right tool there, but the
-  tile synthesis would need to respect the structure, for example by cutting along mortar lines.
+  `herringbone_brick` and `cobblestone_floor_01` in the gallery. Wang tiles matched to the pattern keep strictly
+  periodic textures whole, but these are only roughly periodic, or periodic along a diagonal (herringbone), and
+  the detector does not find a period. They would need region borders that follow the mortar lines.
 * **Baked lighting.** Random rotation also rotates baked shadows. Try `rocky_terrain_02` with *Max rotation*
   at 180°.
 * **More Wang tiles.** 16 tiles of 1 m leave a lattice the metric can see. Three corner colours would give 81
@@ -696,14 +739,14 @@ The Dear ImGui font atlas is a texture too, but it belongs to the UI, not to the
 
 | File | Contents |
 |---|---|
-| [`src/TextureBake.cpp`](src/TextureBake.cpp) | The offline step: procedural texture and generated stress tests, PCA, Gaussianisation, priority, per-mip LUTs and statistics, Wang atlas synthesis, landmark and sprite detection |
+| [`src/TextureBake.cpp`](src/TextureBake.cpp) | The offline step: procedural texture and generated stress tests, PCA, Gaussianisation, priority, per-mip LUTs and statistics, pattern period detection, Wang atlas synthesis, landmark and sprite detection |
 | [`shaders/Ground.hlsl`](shaders/Ground.hlsl) | Every tiling method and every layered feature, in one pixel shader |
 | [`shaders/Resolve.hlsl`](shaders/Resolve.hlsl) | The TAA resolve |
 | [`shaders/ShaderShared.h`](shaders/ShaderShared.h) | Constant buffer layouts, compiled as both HLSL and C++ so the two sides always agree |
 | [`src/Metrics.cpp`](src/Metrics.cpp) | The image metrics: FFT autocorrelation (repetition), seams and detail |
 | [`src/Settings.h`](src/Settings.h) | Every GUI setting, the presets (9 without TAA, 2 TAA modes) and the camera presets |
 | [`src/Demo.cpp`](src/Demo.cpp) | Window, D3D12 device and resources, texture upload, frame rendering, input |
-| [`src/Gui.cpp`](src/Gui.cpp) | The ImGui settings panel |
+| [`src/Gui.cpp`](src/Gui.cpp) | The ImGui settings panel and the keyboard shortcut list |
 | [`src/Capture.cpp`](src/Capture.cpp) | Screenshots, measurement, and the `--capture` / `--suite` modes |
 | [`tools/fetch_textures.ps1`](tools/fetch_textures.ps1) | Downloads the test suite and writes its manifest |
 | `src/main.cpp`, `Math.h`, `Helpers.h`, `TextureLibrary.cpp` | Command line, camera maths, small Win32 / D3D12 helpers, the library (manifest reader and generated test list) |

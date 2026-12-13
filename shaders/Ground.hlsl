@@ -300,12 +300,13 @@ struct Ctx
 
 // Wang corner tiles: every lattice vertex gets a colour (0 or 1) from a hash, so the four tiles around a vertex
 // agree on it. A tile's four corner colours form a 4-bit code, and a table from the bake says where the tile with
-// that code sits in the 4x4 atlas.
+// that code sits in the 4x4 atlas. Tiles are a quarter of the texture across, unless the bake fitted them to a
+// regular pattern (a whole number of pattern periods): Features.wangTiles says how many fit in one repeat.
 uint CornerColour(int2 vertex) { return (Hash2(vertex ^ int2(0x1d3, 0x2f1)) >> 9) & 1; }
 
 float2 WangAtlasUV(float2 uv, out float2 tileCoord)
 {
-    tileCoord = uv * WANG_TILES_PER_SIDE;
+    tileCoord = uv * Features.wangTiles;
     int2 t    = (int2)floor(tileCoord);
     uint code = CornerColour(t) | CornerColour(t + int2(1, 0)) << 1 | CornerColour(t + int2(0, 1)) << 2 |
                 CornerColour(t + int2(1, 1)) << 3;
@@ -441,10 +442,11 @@ Surface EvalSurface(Ctx ctx, float2 uv, float2 dx, float2 dy)
     {
         float2 tc;
         float2 auv = WangAtlasUV(uv, tc);
-        s.g = Tex.SampleGrad(Samp, auv, dx, dy);
+        float2 k   = Features.wangTiles / WANG_TILES_PER_SIDE; // atlas UV per texture UV
+        s.g = Tex.SampleGrad(Samp, auv, dx * k, dy * k);
         if (ctx.needGrad)
-            s.hgrad = TexHeightGrad(auv, s.g.a, dx, dy, ctx.lod) / tile;
-        s.edge = GridLine(tc, ctx.fw * WANG_TILES_PER_SIDE);
+            s.hgrad = TexHeightGrad(auv, s.g.a, dx * k, dy * k, ctx.lod) * k / tile;
+        s.edge = GridLine(tc, ctx.fw * Features.wangTiles);
         uint h = Hash2((int2)floor(tc));
         s.tint = float3(U01(HashU(h + 1)), U01(HashU(h + 2)), U01(HashU(h + 3)));
         if (ctx.debugLandmarks)
@@ -493,7 +495,8 @@ float HeightAt(Ctx ctx, float2 uv, float2 dx, float2 dy)
     else
     {
         float2 tc;
-        h = Tex.SampleGrad(Samp, WangAtlasUV(uv, tc), dx, dy).a;
+        float2 k = Features.wangTiles / WANG_TILES_PER_SIDE;
+        h = Tex.SampleGrad(Samp, WangAtlasUV(uv, tc), dx * k, dy * k).a;
     }
     return h;
 }
@@ -813,7 +816,7 @@ float4 PSMain(VSOut input) : SV_Target
         // Fade grid lines out once cells get too small on screen, otherwise they alias into a solid colour.
         float density = ctx.method == METHOD_HEX ? Frame.cellDensity * HEX_SCALE
                       : ctx.method == METHOD_RANDOM_CELLS ? Frame.cellDensity * HEX_SCALE * 0.5
-                      : ctx.method == METHOD_WANG ? WANG_TILES_PER_SIDE : 1.0;
+                      : ctx.method == METHOD_WANG ? max(Features.wangTiles.x, Features.wangTiles.y) : 1.0;
         float cellsPerPixel = (ctx.fw.x + ctx.fw.y) * 0.5 * density;
         if (ctx.method != METHOD_NAIVE)
             col = lerp(col, SrgbToLinear(s.tint), 0.45);

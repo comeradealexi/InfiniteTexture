@@ -575,6 +575,12 @@ bool FindCornerTorus(uint32_t& bits)
     return false;
 }
 
+// A pattern's correlation peak must reach this, and rise this far above the dip before it. Measured on the test
+// suite: the five regular patterns peak at 0.32-0.91 with a prominence of 0.35 or more; the nearest irregular
+// textures (cobblestones, the arrows test) reach 0.30 / 0.24 and 0.29 / 0.20, and most stay below 0.05.
+constexpr float kPatternThreshold = 0.3f;
+constexpr float kPatternProminence = 0.3f;
+
 // Re-synthesises the texture as 16 Wang *corner* tiles (Lagae & Dutre 2006): every tile corner has one of two
 // colours, and a tile is chosen by its four corner colours. Compared with edge-coloured Wang tiles this avoids
 // mismatches where four tiles meet, and an edge's content depends on BOTH its corner colours, so two edges only
@@ -589,12 +595,22 @@ bool FindCornerTorus(uint32_t& bits)
 // exactly. The regions are merged with a priority-weighted, variance-preserving blend (as in the shader), plus a
 // little noise, so the transitions follow stone outlines instead of straight lines.
 // Works in Gaussian space; decorrelated colour for the result comes from the original mip-0 LUT.
+//
+// Regular patterns (tiles, grates) need two more things, or the pattern breaks at every tile border: every source
+// region must start at a whole number of pattern periods, so all regions are in phase, and a tile must span a whole
+// number of periods, so the phase also carries on into the next tile. 'tileSrc' is how many source texels (at full
+// resolution) one tile spans along each axis, and 'period' the pattern period (0 = none along that axis). A tile is
+// still stored in S/4 texels of the atlas, so it is resampled by the ratio of the two, which stays close to 1.
 void BuildWangAtlas(std::vector<float>& stored, std::vector<float>& dec, uint32_t size, uint32_t level,
-                    const float* lut, uint32_t seed, uint32_t tileForCorners[16])
+                    const float* lut, uint32_t seed, uint32_t tileForCorners[16], const float tileSrc[2],
+                    const float period[2])
 {
     const int S = int(size);
     const int N = int(BakedTexture::kWangTilesPerSide);
     const int T = S / N;
+    const double levelScale = 1.0 / double(1u << level);
+    const double srcT[2] = {tileSrc[0] * levelScale, tileSrc[1] * levelScale}; // source texels per tile, this level
+    const double step[2] = {srcT[0] / T, srcT[1] / T};                          // source texels per atlas texel
 
     uint32_t torus = 0;
     FindCornerTorus(torus); // always exists for 4x4
@@ -609,13 +625,35 @@ void BuildWangAtlas(std::vector<float>& stored, std::vector<float>& dec, uint32_
     // Source origins: 2 corner colours, 4 horizontal-edge colour pairs, 4 vertical-edge pairs, one per interior.
     enum { kCorner = 0, kHorizontal = 2, kVertical = 6, kInterior = 10 };
     const int kSources = kInterior + N * N;
-    std::vector<int> ox(kSources), oy(kSources);
+    std::vector<double> origin[2] = {std::vector<double>(kSources), std::vector<double>(kSources)};
     for (int i = 0; i < kSources; ++i)
-    {
-        // Chosen at full resolution so that every mip level uses the same source regions.
-        ox[size_t(i)] = int(Rand01(Hash(seed * 977u + uint32_t(i) * 2u)) * float(S << level)) >> level;
-        oy[size_t(i)] = int(Rand01(Hash(seed * 977u + uint32_t(i) * 2u + 1u)) * float(S << level)) >> level;
-    }
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            // Chosen at full resolution so that every mip level uses the same source regions.
+            const float r = Rand01(Hash(seed * 977u + uint32_t(i) * 2u + uint32_t(axis)));
+            const int full = S << level;
+            if (period[axis] > 0.0f) // a whole number of periods
+                origin[axis][size_t(i)] = std::floor(r * full / period[axis]) * period[axis] * levelScale;
+            else
+                origin[axis][size_t(i)] = double(int(r * float(full)) >> level);
+        }
+    // Bilinear fetch of the stored texture at a position in texels (wrapping). Exact texel positions return the
+    // texel itself, so unpatterned textures come out the same as with plain texel reads.
+    auto fetch = [&](double x, double y, float out[4]) {
+        const double fx0 = std::floor(x), fy0 = std::floor(y);
+        const float fx = float(x - fx0), fy = float(y - fy0);
+        const int x0 = Wrap(int(fx0), S), y0 = Wrap(int(fy0), S), x1 = Wrap(x0 + 1, S), y1 = Wrap(y0 + 1, S);
+        const float* p00 = &stored[(size_t(y0) * S + x0) * 4];
+        const float* p10 = &stored[(size_t(y0) * S + x1) * 4];
+        const float* p01 = &stored[(size_t(y1) * S + x0) * 4];
+        const float* p11 = &stored[(size_t(y1) * S + x1) * 4];
+        for (int c = 0; c < 4; ++c)
+        {
+            const float top = fx > 0.0f ? p00[c] + (p10[c] - p00[c]) * fx : p00[c];
+            const float bottom = fx > 0.0f ? p01[c] + (p11[c] - p01[c]) * fx : p01[c];
+            out[c] = fy > 0.0f ? top + (bottom - top) * fy : top;
+        }
+    };
 
     // Shared regions are kept small, so most of each tile is its own. They are at least 4 texels wide at every mip
     // level: any narrower and the content no longer continues across the border at that resolution, and distant
@@ -645,9 +683,11 @@ void BuildWangAtlas(std::vector<float>& stored, std::vector<float>& dec, uint32_
             const int src[9] = {kCorner + nw,         kCorner + ne,         kCorner + sw,
                                 kCorner + se,         kHorizontal + nw * 2 + ne, kHorizontal + sw * 2 + se,
                                 kVertical + nw * 2 + sw, kVertical + ne * 2 + se, kInterior + tr * N + tc};
-            // Offset of the pixel from the point each source is anchored to (corner, edge or tile origin).
-            const int offX[9] = {lx, lx - T, lx, lx - T, lx, lx, lx, lx - T, lx};
-            const int offY[9] = {ly, ly, ly - T, ly - T, ly, ly - T, ly, ly, ly};
+            // Offset of the pixel from the point each source is anchored to (corner, edge or tile origin), in source
+            // texels. Sources anchored on the far side of the tile count back from its far border.
+            const double px = lx * step[0], py = ly * step[1];
+            const double offX[9] = {px, px - srcT[0], px, px - srcT[0], px, px, px, px - srcT[0], px};
+            const double offY[9] = {py, py, py - srcT[1], py - srcT[1], py, py - srcT[1], py, py, py};
 
             // Distances to the tile's four borders and corners, in pixels.
             const double dn = ly + 0.5, ds = T - ly - 0.5, dw = lx + 0.5, de = T - lx - 0.5;
@@ -673,15 +713,16 @@ void BuildWangAtlas(std::vector<float>& stored, std::vector<float>& dec, uint32_
             w[8] = fade(dn, band) * fade(ds, band) * fade(dw, band) * fade(de, band);
 
             double sum = 0.0;
-            size_t idx[9];
+            float v[9][4];
             for (int k = 0; k < 9; ++k)
             {
-                const int sx = Wrap(ox[size_t(src[k])] + offX[k], S), sy = Wrap(oy[size_t(src[k])] + offY[k], S);
-                idx[k] = size_t(sy) * S + size_t(sx);
-                // Priority (features win) plus noise, both read at the source texel. Tiles that share a source read
-                // the same texel, so they agree on its weight; the noise makes the region outlines irregular.
-                const double noise = Fbm((sx + 0.5f) / S, (sy + 0.5f) / S, 32, 2, seed + 7u) - 0.5;
-                w[k] = w[k] * w[k] * std::exp2(priority * stored[idx[k] * 4 + 3] + noiseAmt * noise);
+                const double sx = origin[0][size_t(src[k])] + offX[k], sy = origin[1][size_t(src[k])] + offY[k];
+                fetch(sx, sy, v[k]);
+                // Priority (features win) plus noise, both read at the source position. Tiles that share a source
+                // read the same position, so they agree on its weight; the noise makes the region outlines irregular.
+                const double wx = sx - std::floor(sx / S) * S, wy = sy - std::floor(sy / S) * S;
+                const double noise = Fbm(float((wx + 0.5) / S), float((wy + 0.5) / S), 32, 2, seed + 7u) - 0.5;
+                w[k] = w[k] * w[k] * std::exp2(priority * v[k][3] + noiseAmt * noise);
                 sum += w[k];
             }
             double sum2 = 0.0;
@@ -696,12 +737,12 @@ void BuildWangAtlas(std::vector<float>& stored, std::vector<float>& dec, uint32_
             {
                 double g = 0.0;
                 for (int k = 0; k < 9; ++k)
-                    g += w[k] * (stored[idx[k] * 4 + c] - 0.5);
+                    g += w[k] * (v[k][c] - 0.5);
                 outS[o * 4 + c] = float(0.5 + g * norm);
             }
             double a = 0.0;
             for (int k = 0; k < 9; ++k)
-                a += w[k] * stored[idx[k] * 4 + 3];
+                a += w[k] * v[k][3];
             outS[o * 4 + 3] = float(a);
 
             const double edgeDistMin = std::min(std::min(dn, ds), std::min(dw, de));
@@ -927,6 +968,94 @@ std::vector<TextureFeature> DetectSprites(const std::vector<float>& stored, uint
 }
 } // namespace
 
+PatternPeriod DetectPatternPeriod(const std::vector<float>& signal, uint32_t w, uint32_t h)
+{
+    // Work at 512 texels or less: plenty for periods of 8 texels and up, and fast.
+    std::vector<float> a = signal;
+    uint32_t aw = w, ah = h, factor = 1;
+    while (aw > 512 && ah > 512 && aw % 2 == 0 && ah % 2 == 0)
+    {
+        a = Downsample<1>(a, aw, ah, aw / 2, ah / 2);
+        aw /= 2;
+        ah /= 2;
+        factor *= 2;
+    }
+    double mean = 0.0, var = 0.0;
+    for (float v : a)
+        mean += v;
+    mean /= double(a.size());
+    for (float& v : a)
+    {
+        v -= float(mean);
+        var += double(v) * v;
+    }
+    var /= double(a.size());
+
+    PatternPeriod out;
+    if (var < 1e-12)
+        return out;
+    for (int axis = 0; axis < 2; ++axis)
+    {
+        // Correlation of the texture with itself shifted by every lag up to half its size.
+        const int size = int(axis == 0 ? aw : ah);
+        const int maxLag = size / 2;
+        std::vector<float> corr(size_t(maxLag) + 1, 0.0f);
+        ParallelRows(uint32_t(maxLag), [&](uint32_t i) {
+            const int lag = int(i) + 1;
+            double s = 0.0;
+            for (uint32_t y = 0; y < ah; ++y)
+            {
+                const float* row = &a[size_t(y) * aw];
+                const float* other = axis == 0 ? row : &a[size_t((y + uint32_t(lag)) % ah) * aw];
+                const uint32_t shift = axis == 0 ? uint32_t(lag) : 0u;
+                float rowSum = 0.0f;
+                for (uint32_t x = 0; x + shift < aw; ++x) // the part that does not wrap...
+                    rowSum += row[x] * other[x + shift];
+                for (uint32_t x = aw - shift; x < aw; ++x) // ...and the part that does
+                    rowSum += row[x] * other[x + shift - aw];
+                s += rowSum;
+            }
+            corr[size_t(lag)] = float(s / double(a.size()) / var);
+        });
+        // Any texture correlates with itself over short lags because neighbouring texels are alike. A pattern shows
+        // as a peak that rises well above the dip before it. Its multiples peak too, so take the shortest lag that
+        // peaks nearly as high as the best one.
+        int bestLag = 0;
+        float bestCorr = 0.0f;
+        std::vector<std::pair<int, float>> peaks;
+        for (int lag = 4; lag <= maxLag - 2; ++lag)
+        {
+            const float c = corr[size_t(lag)];
+            if (c < corr[size_t(lag) - 1] || c < corr[size_t(lag) + 1] || c < corr[size_t(lag) - 2] ||
+                c < corr[size_t(lag) + 2])
+                continue;
+            float dip = c;
+            for (int l = lag / 2; l < lag; ++l)
+                dip = std::min(dip, corr[size_t(l)]);
+            if (c < kPatternThreshold || c - dip < kPatternProminence)
+                continue;
+            peaks.push_back({lag, c});
+            if (c > bestCorr)
+            {
+                bestCorr = c;
+                bestLag = lag;
+            }
+        }
+        if (bestLag == 0)
+            continue;
+        for (const auto& [lag, c] : peaks)
+            if (c >= 0.85f * bestCorr)
+            {
+                // The texture tiles, so a true period divides it a whole number of times.
+                const int n = std::max(1, int(std::lround(double(size) / lag)));
+                out.period[axis] = float(double(size) * factor / n);
+                out.strength[axis] = c;
+                break;
+            }
+    }
+    return out;
+}
+
 BakedTexture BakeTexture(const SourceImage& input, const BakeOptions& options)
 {
     // The Wang atlas needs a square texture divisible into 4x4 tiles; crop if necessary.
@@ -1012,7 +1141,8 @@ BakedTexture BakeTexture(const SourceImage& input, const BakeOptions& options)
             stored[i * 4 + k] = Quantize(float(0.5 + InvNormalCdf(q[i]) / 6.0)) / 255.0f;
     }
 
-    // 4. Priority channel: luminance minus its local average, rank-normalised to a uniform [0,1].
+    // 4. Priority channel: luminance minus its local average, rank-normalised to a uniform [0,1]. The high-passed
+    //    luminance also tells whether the texture is a regular pattern.
     {
         std::vector<float> lum(n), blur;
         for (size_t i = 0; i < n; ++i)
@@ -1023,6 +1153,7 @@ BakedTexture BakeTexture(const SourceImage& input, const BakeOptions& options)
         BoxBlurWrap(blur, int(w), int(h), radius);
         for (size_t i = 0; i < n; ++i)
             lum[i] -= blur[i];
+        out.pattern = DetectPatternPeriod(lum, w, h);
         std::vector<double> q = Quantiles(lum);
         for (size_t i = 0; i < n; ++i)
             stored[i * 4 + 3] = Quantize(float(q[i])) / 255.0f;
@@ -1034,6 +1165,7 @@ BakedTexture BakeTexture(const SourceImage& input, const BakeOptions& options)
     //    does not have, and distant Wang tiles would show seams.
     const bool wang = options.layout == TextureLayout::WangAtlas;
     std::vector<float> srcStored, srcDec;
+    float tileSrc[2] = {}, period[2] = {};
     auto buildWangLevel = [&](uint32_t size, uint32_t level) {
         const size_t count = size_t(size) * size;
         std::vector<uint8_t> q(count * 4);
@@ -1044,10 +1176,19 @@ BakedTexture BakeTexture(const SourceImage& input, const BakeOptions& options)
             BuildLutChannel(q, srcDec, count, k, lut.data());
         stored = srcStored;
         dec = srcDec;
-        BuildWangAtlas(stored, dec, size, level, lut.data(), options.seed, out.wangTileForCorners);
+        BuildWangAtlas(stored, dec, size, level, lut.data(), options.seed, out.wangTileForCorners, tileSrc, period);
     };
     if (wang)
     {
+        // A regular pattern: tiles span a whole number of periods, as close as possible to a quarter of the texture.
+        for (int axis = 0; axis < 2; ++axis)
+        {
+            const float quarter = float(w) / float(BakedTexture::kWangTilesPerSide);
+            const float p = options.wangMatchPattern ? out.pattern.period[axis] : 0.0f;
+            period[axis] = p;
+            tileSrc[axis] = p > 0.0f ? std::max(1.0f, std::round(quarter / p)) * p : quarter;
+            out.wangTileUv[axis] = tileSrc[axis] / float(w);
+        }
         srcStored = stored;
         srcDec = dec;
         buildWangLevel(w, 0);

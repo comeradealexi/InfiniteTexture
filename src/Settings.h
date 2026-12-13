@@ -58,6 +58,7 @@ struct Settings
     float snow = 0.0f;               // snow cover, 0..1 (settles on high, flat parts)
     bool taa = false;                // temporal anti-aliasing: off unless turned on explicitly
     TextureLayout layout = TextureLayout::Original; // the Wang method needs the texture re-baked as an atlas
+    bool wangMatchPattern = true;    // fit Wang tiles to a regular pattern's period, if the texture has one
 
     // ---- Scene and look (presets leave these alone)
     float tileSize = 4.0f;           // metres per texture repeat

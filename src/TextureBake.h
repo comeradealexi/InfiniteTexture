@@ -39,6 +39,19 @@ struct BakeOptions
 {
     TextureLayout layout = TextureLayout::Original;
     uint32_t seed = 7;
+    // Wang atlas only: if the texture is a regular pattern (tiles, grates, bricks), size the Wang tiles in whole
+    // pattern periods and take their source regions only at whole periods, so the pattern continues across tiles.
+    bool wangMatchPattern = true;
+};
+
+// A regular pattern found in the texture: its repeat period along each axis, in texels of the full-resolution
+// texture (0 = no period along that axis), and how strongly the texture correlates with itself at that period
+// (1 = an exact repeat).
+struct PatternPeriod
+{
+    float period[2] = {0.0f, 0.0f};
+    float strength[2] = {0.0f, 0.0f};
+    bool Found() const { return period[0] > 0.0f || period[1] > 0.0f; }
 };
 
 // A circular region of the texture, in texture UV units.
@@ -90,6 +103,17 @@ struct BakedTexture
     // Wang corner tiles: corner code (NW | NE<<1 | SW<<2 | SE<<3, one bit per corner colour) -> tile index in the
     // 4x4 atlas (row * 4 + column). Only meaningful for the Wang atlas layout.
     uint32_t wangTileForCorners[16] = {};
+    // Size of one Wang tile in texture UV units, per axis: 1/4 normally; a whole number of pattern periods when the
+    // tiles were matched to a regular pattern.
+    float wangTileUv[2] = {0.25f, 0.25f};
+
+    // Detected for every layout (shown in the GUI); used by the Wang atlas when BakeOptions::wangMatchPattern is on.
+    PatternPeriod pattern;
 };
+
+// Finds the period of a regular pattern from the texture's autocorrelation along each axis. 'signal' is a
+// high-passed luminance. Only periods that divide the texture an integer number of times are considered, since
+// the texture tiles.
+PatternPeriod DetectPatternPeriod(const std::vector<float>& signal, uint32_t w, uint32_t h);
 
 BakedTexture BakeTexture(const SourceImage& src, const BakeOptions& options);
