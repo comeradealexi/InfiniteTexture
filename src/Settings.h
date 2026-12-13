@@ -14,7 +14,8 @@ enum Method { MethodNaive = METHOD_NAIVE, MethodRandomCells = METHOD_RANDOM_CELL
 enum Blend { BlendLinear = BLEND_LINEAR, BlendHistogram = BLEND_HISTOGRAM, BlendStochastic = BLEND_STOCHASTIC };
 enum MacroMode { MacroOff = MACRO_OFF, MacroProcedural = MACRO_NOISE, MacroSelf = MACRO_SELF };
 enum View { ViewFinal = VIEW_FINAL, ViewRaw = VIEW_RAW, ViewHeight = VIEW_HEIGHT, ViewNormals = VIEW_NORMALS,
-            ViewLandmarks = VIEW_LANDMARKS, ViewCellBorders = VIEW_CELL_BORDERS };
+            ViewLandmarks = VIEW_LANDMARKS, ViewCellBorders = VIEW_CELL_BORDERS, ViewUV = VIEW_UV,
+            ViewWireframe = VIEW_WIREFRAME };
 enum ParallaxMode { ParallaxExact = PARALLAX_EXACT, ParallaxCached = PARALLAX_CACHED,
                     ParallaxDominant = PARALLAX_DOMINANT };
 
@@ -25,7 +26,8 @@ inline const char* const kBlendNames[] = {"Linear colour blend", "Histogram-pres
                                           "Stochastic single tap (TAA)"};
 inline const char* const kMacroNames[] = {"Off", "Procedural noise", "Self (texture at coarse scale)"};
 inline const char* const kViewNames[] = {"Final", "Raw stored Gaussian data", "Height / priority (alpha)", "Normals",
-                                         "Landmark highlight", "Cell borders"};
+                                         "Landmark highlight", "Cell borders", "UV (texture coordinate read)",
+                                         "Wireframe"};
 inline const char* const kLayoutNames[] = {"Original", "Wang corner tile atlas (16 tiles)"};
 inline const char* const kParallaxNames[] = {"Exact (full blend per step)", "Cached cells (3 taps per step)",
                                              "Dominant sample (1 tap per step)"};
@@ -71,6 +73,7 @@ struct Settings
     float fogDensity = 0.0011f;
     int view = ViewFinal;            // View: final image or one of the debug views
     bool overlay = false;            // tint each cell and draw cell borders
+    bool showTextures = false;       // show every GPU texture in use, on screen
     bool split = false;              // naive reference on the left of the split line
     float splitFrac = 0.5f;          // split line position, 0..1 of the window width
 };

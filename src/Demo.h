@@ -31,6 +31,17 @@ constexpr DXGI_FORMAT kSceneFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr float kFogColor[3] = {0.50f, 0.60f, 0.75f}; // fog / sky colour (linear)
 constexpr float kGroundHalfExtent = 4096.0f;          // the ground quad is 8 km across
 
+// Shader-resource view channel swizzles for the "textures in use" overlay, which ImGui draws with alpha blending.
+constexpr UINT kRgbOpaque = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1,
+    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+constexpr UINT kAlphaAsGrey = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3,
+    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+constexpr UINT kRedAsGrey = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0, D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+    D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+
 using shader::FeatureConstants;
 using shader::GroundConstants;
 using shader::ResolveConstants;
@@ -51,7 +62,12 @@ enum SrvSlot : UINT
     SrvGroundTexture = 0,
     SrvResolveTable0 = 1, // scene, depth, history0
     SrvResolveTable1 = 4, // scene, depth, history1
-    SrvImGuiFirst = 7,
+    SrvImGuiFirst = 7,   // ImGui's font atlas
+    SrvDebugBakedRgb = 16, // views for the "textures in use" overlay, drawn by ImGui
+    SrvDebugBakedAlpha = 17,
+    SrvDebugScene = 18,
+    SrvDebugDepth = 19,
+    SrvDebugHistory0 = 20, // + history index
     SrvCount = 32,
 };
 // RTV slots.
@@ -70,7 +86,7 @@ struct ShortcutHelp
     const char* keys;
     const char* action;
 };
-extern const ShortcutHelp kShortcuts[20];
+extern const ShortcutHelp kShortcuts[21];
 
 // One line of the measurement table (see Metrics.h).
 struct MeasureRow
@@ -112,6 +128,7 @@ private:
     void TextureRotationDefaults(float& maxRotation, bool& flip180) const;
     void ApplyCamera(int i);
     void DrawGui();
+    void DrawTextureOverlay(); // every GPU texture the frame uses, as thumbnails
     bool ReadCapture(std::vector<uint8_t>& rgba, uint32_t& pitch);
     bool SaveCapture(const fs::path& file);
     MeasureRow Measure(const char* name);
@@ -146,7 +163,7 @@ private:
     bool m_historyValid = false;
 
     ComPtr<ID3D12RootSignature> m_groundRootSig, m_resolveRootSig;
-    ComPtr<ID3D12PipelineState> m_groundPso, m_resolvePso;
+    ComPtr<ID3D12PipelineState> m_groundPso, m_resolvePso, m_wirePso;
 
     ComPtr<ID3D12Resource> m_texture, m_lutBuffer, m_constants, m_features;
     uint8_t* m_constantsPtr = nullptr;

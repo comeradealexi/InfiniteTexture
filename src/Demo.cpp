@@ -273,6 +273,16 @@ void Demo::CreateSizeDependentResources()
     }
     m_historyValid = false;
 
+    // Views for the "textures in use" overlay, which ImGui draws as opaque images.
+    srv.Shader4ComponentMapping = kRgbOpaque;
+    srv.Format = kSceneFormat;
+    m_device->CreateShaderResourceView(m_scene.Get(), &srv, srvAt(SrvDebugScene));
+    for (int i = 0; i < 2; ++i)
+        m_device->CreateShaderResourceView(m_history[i].Get(), &srv, srvAt(SrvDebugHistory0 + i));
+    srv.Shader4ComponentMapping = kRedAsGrey;
+    srv.Format = DXGI_FORMAT_R32_FLOAT;
+    m_device->CreateShaderResourceView(m_depth.Get(), &srv, srvAt(SrvDebugDepth));
+
     D3D12_RESOURCE_DESC bbDesc = m_backBuffers[0]->GetDesc();
     UINT64 total = 0;
     m_device->GetCopyableFootprints(&bbDesc, 0, 1, 0, &m_captureFootprint, nullptr, nullptr, &total);
@@ -362,9 +372,10 @@ bool Demo::CreatePipelines()
     fs::path ground = FindShader("Ground.hlsl"), resolve = FindShader("Resolve.hlsl");
     ComPtr<ID3DBlob> gvs = CompileShader(ground, "VSMain", "vs_5_1");
     ComPtr<ID3DBlob> gps = CompileShader(ground, "PSMain", "ps_5_1");
+    ComPtr<ID3DBlob> wps = CompileShader(ground, "PSWire", "ps_5_1");
     ComPtr<ID3DBlob> rvs = CompileShader(resolve, "VSMain", "vs_5_1");
     ComPtr<ID3DBlob> rps = CompileShader(resolve, "PSMain", "ps_5_1");
-    if (!gvs || !gps || !rvs || !rps)
+    if (!gvs || !gps || !wps || !rvs || !rps)
         return false;
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
@@ -395,6 +406,16 @@ bool Demo::CreatePipelines()
     if (FAILED(m_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&groundPso))))
         return false;
 
+    // Wireframe view: the same geometry as lines, drawn over the ground.
+    d.PS = {wps->GetBufferPointer(), wps->GetBufferSize()};
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME;
+    d.DepthStencilState.DepthEnable = FALSE;
+    d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    ComPtr<ID3D12PipelineState> wirePso;
+    if (FAILED(m_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&wirePso))))
+        return false;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+
     d.pRootSignature = m_resolveRootSig.Get();
     d.VS = {rvs->GetBufferPointer(), rvs->GetBufferSize()};
     d.PS = {rps->GetBufferPointer(), rps->GetBufferSize()};
@@ -409,6 +430,7 @@ bool Demo::CreatePipelines()
         return false;
 
     m_groundPso = groundPso;
+    m_wirePso = wirePso;
     m_resolvePso = resolvePso;
     printf("Shaders compiled: %ls, %ls\n", ground.c_str(), resolve.c_str());
     return true;
@@ -550,6 +572,13 @@ void Demo::UploadBaked(const BakedTexture& baked)
     srv.Texture2D.MipLevels = mips;
     D3D12_CPU_DESCRIPTOR_HANDLE h = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
     h.ptr += SIZE_T(SrvGroundTexture) * m_srvStride;
+    m_device->CreateShaderResourceView(m_texture.Get(), &srv, h);
+    // The same texture for the "textures in use" overlay: its rgb and its alpha as two opaque images.
+    srv.Shader4ComponentMapping = kRgbOpaque;
+    h.ptr += SIZE_T(SrvDebugBakedRgb - SrvGroundTexture) * m_srvStride;
+    m_device->CreateShaderResourceView(m_texture.Get(), &srv, h);
+    srv.Shader4ComponentMapping = kAlphaAsGrey;
+    h.ptr += SIZE_T(SrvDebugBakedAlpha - SrvDebugBakedRgb) * m_srvStride;
     m_device->CreateShaderResourceView(m_texture.Get(), &srv, h);
 
     FeatureConstants fc = {};
@@ -755,6 +784,11 @@ void Demo::Render(bool capture, bool drawUi)
     m_cmdList->SetGraphicsRootDescriptorTable(2, srvGpuAt(SrvGroundTexture));
     m_cmdList->SetGraphicsRootShaderResourceView(3, m_lutBuffer->GetGPUVirtualAddress());
     m_cmdList->DrawInstanced(6, 1, 0, 0);
+    if (m_settings.view == ViewWireframe)
+    {
+        m_cmdList->SetPipelineState(m_wirePso.Get());
+        m_cmdList->DrawInstanced(6, 1, 0, 0);
+    }
     m_cmdList->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, fi * kQueries + 1);
 
     // ---- resolve (TAA or plain copy) to the back buffer + next history
@@ -774,13 +808,18 @@ void Demo::Render(bool capture, bool drawUi)
     m_cmdList->SetGraphicsRootDescriptorTable(1, srvGpuAt(m_historyWrite == 0 ? SrvResolveTable1 : SrvResolveTable0));
     m_cmdList->DrawInstanced(3, 1, 0, 0);
     m_cmdList->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, fi * kQueries + 2);
+    // The scene and depth go back to being render targets; the "textures in use" overlay reads them in the UI
+    // pass first.
+    const D3D12_RESOURCE_BARRIER backToTargets[2] = {
+        Transition(m_scene.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        Transition(m_depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+    };
+    const bool uiReadsTargets = drawUi && m_settings.showTextures;
     {
-        D3D12_RESOURCE_BARRIER b[3] = {
-            Transition(m_scene.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
-            Transition(m_depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE),
-            Transition(histWrite, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-        };
-        m_cmdList->ResourceBarrier(3, b);
+        auto hist = Transition(histWrite, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        m_cmdList->ResourceBarrier(1, &hist);
+        if (!uiReadsTargets)
+            m_cmdList->ResourceBarrier(2, backToTargets);
     }
 
     // ---- UI
@@ -790,6 +829,8 @@ void Demo::Render(bool capture, bool drawUi)
         m_cmdList->OMSetRenderTargets(1, &uiRtv, FALSE, nullptr);
         ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), m_cmdList.Get());
     }
+    if (uiReadsTargets)
+        m_cmdList->ResourceBarrier(2, backToTargets);
     m_cmdList->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, fi * kQueries + 3);
     m_cmdList->ResolveQueryData(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, fi * kQueries, kQueries,
                                 m_queryReadback.Get(), fi * kQueries * sizeof(UINT64));
@@ -954,6 +995,8 @@ void Demo::OnKey(WPARAM key)
         m_pendingMeasureCurrent = true;
     else if (key == 'H')
         m_showGui = !m_showGui;
+    else if (key == 'I')
+        s.showTextures = !s.showTextures;
     else if (key == VK_TAB)
         s.split = !s.split;
     else if (key == 'G')
@@ -1108,6 +1151,7 @@ void Demo::Run()
         ImGui::NewFrame();
         if (m_showGui)
             DrawGui();
+        DrawTextureOverlay();
         ImGui::Render();
         Render(false, true);
 

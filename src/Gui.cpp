@@ -45,13 +45,14 @@ void Warning(const char* text)
 } // namespace
 
 // Every keyboard shortcut, as listed in the panel (and in the README).
-const ShortcutHelp kShortcuts[20] = {
+const ShortcutHelp kShortcuts[21] = {
     {"1 - 9", "presets 1-9 (no TAA)"},
     {"Shift+1, Shift+2", "TAA modes T1 and T2"},
     {"[  ]", "previous / next texture in the library"},
     {"Tab", "split screen: naive repeat on the left"},
     {"G", "cell overlay"},
-    {"V", "cycle the view (final, raw, height, normals, landmarks, cell borders)"},
+    {"V", "cycle the view (final, raw, height, normals, landmarks, cell borders, UV, wireframe)"},
+    {"I", "show every texture in use, on screen"},
     {"R", "cycle the rotation limit: any angle, 15 degrees, none"},
     {"F", "random 180 degree flips on / off"},
     {"L", "height-based lighting on / off"},
@@ -195,6 +196,14 @@ void Demo::DrawGui()
         ImGui::Checkbox("Cell overlay (G)", &s.overlay);
         HelpMarker("Tints each cell by its random transform and draws the cell borders; bombed stones show white.");
         ImGui::Combo("View (V)", &s.view, kViewNames, IM_ARRAYSIZE(kViewNames));
+        HelpMarker("Final: the lit result. Raw: the stored Gaussian data after blending. Height: the alpha channel. "
+                   "Normals: from the height. Landmarks: magenta where landmarks show, blue where suppressed. Cell "
+                   "borders: where cells or tiles meet. UV: red = u and green = v of the texel each pixel reads "
+                   "(the dominant sample where samples blend; the atlas position for Wang tiles). Wireframe: the "
+                   "ground's triangles over the dimmed image: it is one quad, all detail comes from the pixel shader.");
+        ImGui::Checkbox("Textures in use (I)", &s.showTextures);
+        HelpMarker("Shows every texture the frame uses, on screen, alongside any view: the ONE baked texture (rgb and "
+                   "alpha), its LUT, and the render targets.");
         for (int i = 0; i < int(std::size(kCameraPresets)); ++i)
         {
             if (i > 0)
@@ -506,4 +515,117 @@ void Demo::DrawGui()
 
     if (taaBefore != s.taa)
         m_historyValid = false;
+}
+
+// Every texture the frame touches, drawn on screen. The ground pass reads ONE texture (rgb and alpha shown
+// separately) plus the LUT buffer; everything else is a render target of the frame itself.
+void Demo::DrawTextureOverlay()
+{
+    Settings& s = m_settings;
+    if (!s.showTextures || m_uploadedLayout < 0)
+        return;
+    const BakedTexture& b = m_bakes[m_uploadedLayout];
+    const float scale = float(GetDpiForWindow(m_hwnd)) / 96.0f;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 10 * scale, vp->WorkPos.y + vp->WorkSize.y - 10 * scale),
+                            ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.85f);
+    if (!ImGui::Begin("Textures in use (I)", &s.showTextures,
+                      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings))
+    {
+        ImGui::End();
+        return;
+    }
+
+    auto handle = [&](UINT slot) {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += UINT64(slot) * m_srvStride;
+        return ImTextureID(h.ptr);
+    };
+    auto megabytes = [](double bytes) { return bytes / (1024.0 * 1024.0); };
+    size_t bakedBytes = 0;
+    for (const auto& m : b.mips)
+        bakedBytes += m.size();
+    const size_t lutBytes = b.lut.size() * sizeof(float);
+    const double targetBytes = double(m_width) * m_height;
+
+    const float side = 150.0f * scale;                                      // square thumbnails
+    const ImVec2 wide(side * 16.0f / 10.0f, side * 16.0f / 10.0f * float(m_height) / float(m_width)); // screen-shaped
+    auto caption = [](const char* title, const char* detail, float width) {
+        ImGui::TextUnformatted(title);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+        ImGui::TextDisabled("%s", detail);
+        ImGui::PopTextWrapPos();
+    };
+    char detail[256];
+
+    ImGui::TextUnformatted("Read by the ground pass: one texture and one small buffer");
+    if (ImGui::BeginTable("inputs", 3, ImGuiTableFlags_SizingFixedFit))
+    {
+        ImGui::TableNextColumn();
+        ImGui::Image(handle(SrvDebugBakedRgb), ImVec2(side, side));
+        sprintf_s(detail, "%ux%u RGBA8, %u mips, %.1f MB in all. Decorrelated colour, Gaussianised%s.", b.width,
+                  b.height, b.mipCount, megabytes(double(bakedBytes)),
+                  b.layout == TextureLayout::WangAtlas ? "; laid out as the 16-tile Wang atlas" : "");
+        caption("The texture: rgb", detail, side);
+
+        ImGui::TableNextColumn();
+        ImGui::Image(handle(SrvDebugBakedAlpha), ImVec2(side, side));
+        caption("The texture: alpha", "The same texture's 4th channel: priority, also used as height.", side);
+
+        // The LUT is a buffer, not a texture: draw its curves (mip 0) instead.
+        ImGui::TableNextColumn();
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p0, ImVec2(p0.x + side, p0.y + side), IM_COL32(20, 20, 24, 255));
+        float lo = 1e9f, hi = -1e9f;
+        for (uint32_t i = 0; i < BakedTexture::kLutSize; ++i)
+            for (int c = 0; c < 3; ++c)
+            {
+                lo = std::min(lo, b.lut[i * 4 + c]);
+                hi = std::max(hi, b.lut[i * 4 + c]);
+            }
+        const ImU32 colours[3] = {IM_COL32(255, 90, 90, 255), IM_COL32(90, 230, 90, 255), IM_COL32(110, 150, 255, 255)};
+        for (int c = 0; c < 3; ++c)
+        {
+            ImVec2 pts[BakedTexture::kLutSize];
+            for (uint32_t i = 0; i < BakedTexture::kLutSize; ++i)
+                pts[i] = ImVec2(p0.x + side * float(i) / float(BakedTexture::kLutSize - 1),
+                                p0.y + side * (1.0f - (b.lut[i * 4 + c] - lo) / std::max(hi - lo, 1e-6f)));
+            dl->AddPolyline(pts, int(BakedTexture::kLutSize), colours[c], 0, 1.5f * scale);
+        }
+        ImGui::Dummy(ImVec2(side, side));
+        sprintf_s(detail, "Buffer, %u entries x %u mips x float4, %.0f KB. Maps each stored channel back to "
+                  "colour (mip 0 shown).", BakedTexture::kLutSize, b.mipCount, double(lutBytes) / 1024.0);
+        caption("Inverse LUT", detail, side);
+        ImGui::EndTable();
+    }
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Render targets of the frame");
+    if (ImGui::BeginTable("targets", 3, ImGuiTableFlags_SizingFixedFit))
+    {
+        ImGui::TableNextColumn();
+        ImGui::Image(handle(SrvDebugScene), wide);
+        sprintf_s(detail, "%dx%d RGBA16F, %.1f MB. Linear HDR, before the resolve (shown without conversion).",
+                  m_width, m_height, megabytes(targetBytes * 8.0));
+        caption("Scene colour", detail, wide.x);
+
+        ImGui::TableNextColumn();
+        ImGui::Image(handle(SrvDebugDepth), wide);
+        sprintf_s(detail, "%dx%d D32, %.1f MB. Reversed Z stores near plane / distance, so anything a few metres "
+                  "away is close to 0 and looks black.", m_width, m_height, megabytes(targetBytes * 4.0));
+        caption("Depth", detail, wide.x);
+
+        ImGui::TableNextColumn();
+        ImGui::BeginDisabled(!s.taa);
+        ImGui::Image(handle(SrvDebugHistory0 + m_historyWrite), wide);
+        ImGui::EndDisabled();
+        sprintf_s(detail, "2 x %dx%d RGBA16F, %.1f MB. Written every frame, read only with TAA%s.", m_width,
+                  m_height, megabytes(targetBytes * 16.0), s.taa ? "" : " (off now)");
+        caption("TAA history", detail, wide.x);
+        ImGui::EndTable();
+    }
+    ImGui::TextDisabled("Plus two small constant buffers (per-frame settings, detected features) and the swap chain.");
+    ImGui::End();
 }

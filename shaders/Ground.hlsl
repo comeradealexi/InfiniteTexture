@@ -283,6 +283,7 @@ struct Surface
     float  landmark; // debug: fraction of this pixel taken from a landmark region
     float  suppressed; // debug: weight moved away from landmarks by landmark control
     float  bomb;     // debug: fraction from texture bombing
+    float2 tuv;      // debug: texture coordinate read (the dominant sample's, where samples blend)
 };
 
 struct Ctx
@@ -328,7 +329,7 @@ Surface EvalSurface(Ctx ctx, float2 uv, float2 dx, float2 dy)
 {
     Surface s;
     s.g = 0; s.hgrad = 0; s.srgb = 0; s.decoded = false; s.tint = 0; s.edge = 0;
-    s.landmark = 0; s.suppressed = 0; s.bomb = 0;
+    s.landmark = 0; s.suppressed = 0; s.bomb = 0; s.tuv = uv;
     const float tile = Frame.tileSize;
 
     if (ctx.method == METHOD_NAIVE)
@@ -351,6 +352,7 @@ Surface EvalSurface(Ctx ctx, float2 uv, float2 dx, float2 dy)
         if (ctx.needGrad)
             s.hgrad = mul(TexHeightGrad(tuv, s.g.a, mul(x.R, dx), mul(x.R, dy), ctx.lod), x.R) / tile;
         s.tint  = x.dbg;
+        s.tuv   = tuv;
         s.edge  = GridLine(p, ctx.fw * density);
         if (ctx.debugLandmarks)
             s.landmark = InLandmark(tuv) ? 1.0 : 0.0;
@@ -388,6 +390,7 @@ Surface EvalSurface(Ctx ctx, float2 uv, float2 dx, float2 dy)
             if (ctx.needGrad)
                 s.hgrad = mul(TexHeightGrad(suv, s.g.a, mul(x.R, dx), mul(x.R, dy), ctx.lod), x.R) / tile;
             s.tint  = x.dbg;
+            s.tuv   = suv;
             if (ctx.debugLandmarks)
                 s.landmark = InLandmark(suv) ? 1.0 : 0.0;
         }
@@ -399,6 +402,7 @@ Surface EvalSurface(Ctx ctx, float2 uv, float2 dx, float2 dy)
             float3 W = ctx.priority ? PriorityWeights(hg.w, float3(c[0].a, c[1].a, c[2].a)) : hg.w;
             W = ApplyFactors(W, lmFactor);
             s.suppressed = dot(W, lmAmount);
+            s.tuv = W.x >= W.y && W.x >= W.z ? tuv[0] : (W.y >= W.z ? tuv[1] : tuv[2]);
 
             if (ctx.blend == BLEND_LINEAR)
             {
@@ -447,6 +451,7 @@ Surface EvalSurface(Ctx ctx, float2 uv, float2 dx, float2 dy)
         if (ctx.needGrad)
             s.hgrad = TexHeightGrad(auv, s.g.a, dx * k, dy * k, ctx.lod) * k / tile;
         s.edge = GridLine(tc, ctx.fw * Features.wangTiles);
+        s.tuv  = auv; // a position in the atlas
         uint h = Hash2((int2)floor(tc));
         s.tint = float3(U01(HashU(h + 1)), U01(HashU(h + 2)), U01(HashU(h + 3)));
         if (ctx.debugLandmarks)
@@ -705,7 +710,14 @@ float3 ApplyMacro(float3 g, float4 n)
     return centred + 0.5;
 }
 
-// ============================================================================================ pixel shader
+// ============================================================================================ pixel shaders
+// Wireframe view: drawn over the ground with the same vertex shader and FILL_MODE_WIREFRAME. The ground is one
+// quad, two triangles: everything else on screen comes from the pixel shader.
+float4 PSWire(VSOut input) : SV_Target
+{
+    return float4(1.0, 0.85, 0.1, 1.0);
+}
+
 float4 PSMain(VSOut input) : SV_Target
 {
     float2 uv0 = input.world.xz / Frame.tileSize;
@@ -809,6 +821,18 @@ float4 PSMain(VSOut input) : SV_Target
     else if (view == VIEW_CELL_BORDERS)
     {
         col = saturate(s.edge).xxx; // where cells or tiles meet: the seam metric measures contrast along these lines
+    }
+    else if (view == VIEW_UV)
+    {
+        // Red = u, green = v of the texel read, plus a faint 8x8 checker in blue to show orientation. A smooth
+        // ramp repeating every metre is the naive repeat; rotated and offset ramps are the per-cell transforms.
+        float2 f       = frac(s.tuv);
+        float  checker = (uint(floor(f.x * 8.0)) + uint(floor(f.y * 8.0))) & 1;
+        col = SrgbToLinear(float3(f, checker * 0.35));
+    }
+    else if (view == VIEW_WIREFRAME)
+    {
+        col *= 0.3; // dimmed, so the triangles drawn on top (PSWire) stand out
     }
 
     if (Frame.overlay != 0)

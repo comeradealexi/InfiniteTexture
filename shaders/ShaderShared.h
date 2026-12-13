@@ -40,6 +40,8 @@ struct float4x4 { float m[4][4]; };
 #define VIEW_NORMALS        3
 #define VIEW_LANDMARKS      4
 #define VIEW_CELL_BORDERS   5 // white where cells / tiles meet; used by the seam metric
+#define VIEW_UV             6 // the texture coordinate each pixel reads (after the tiling transform)
+#define VIEW_WIREFRAME      7 // the final image dimmed, with the ground's triangles drawn on top
 
 #define PARALLAX_EXACT      0 // re-evaluate the full blend at every ray-march step
 #define PARALLAX_CACHED     1 // reuse the pixel's cell transforms along the ray: 3 taps per step

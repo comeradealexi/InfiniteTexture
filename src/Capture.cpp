@@ -264,6 +264,9 @@ void Demo::RunCapture(const fs::path& dir)
     // TAA kept on, but with no accumulation: shows the raw single-sample dither the TAA mode resolves.
     shots.push_back({"stochastic_noaccum_ground", "t1_stochastic", 0, [](Settings& s) { s.taaBlend = 1.0f; }});
     shots.push_back({"split_09_aerial", "09_everything", 2, [](Settings& s) { s.split = true; }});
+    for (const char* key : {"01_naive", "02_randomcells", "05_priority", "08_wang"}) // where each method reads
+        shots.push_back({std::string("uv_") + key + "_mid", key, 1, view(ViewUV)});
+    shots.push_back({"wireframe_09_ground", "09_everything", 0, view(ViewWireframe)});
 
     for (const Shot& shot : shots)
     {
@@ -311,6 +314,20 @@ void Demo::RunCapture(const fs::path& dir)
         Render(i == 39, true);
     }
     SaveCapture(dir / "gui.png");
+
+    // The "textures in use" overlay on its own, over the ground view.
+    m_settings.showTextures = true;
+    for (int i = 0; i < 4; ++i)
+    {
+        ImGui_ImplDX12_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+        DrawTextureOverlay();
+        ImGui::Render();
+        Render(i == 3, true);
+    }
+    SaveCapture(dir / "textures_in_use.png");
+    m_settings.showTextures = false;
     WaitIdle();
 }
 

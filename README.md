@@ -66,7 +66,8 @@ are listed in the panel too:
 | `[` `]` | previous / next texture in the library |
 | `Tab` | split screen: the naive repeat on the left, the current settings on the right (drag the divider) |
 | `G` | cell overlay: cells tinted by their random transform, cell borders, bombed stones in white |
-| `V` | cycle the view: final, raw stored data, height, normals, landmark highlight, cell borders |
+| `V` | cycle the view: final, raw stored data, height, normals, landmark highlight, cell borders, UV, wireframe |
+| `I` | show every texture in use, on screen, alongside any view |
 | `R` | cycle the rotation limit: any angle, ±15°, none |
 | `F` | random 180° flips on / off |
 | `L` | height-based lighting on / off |
@@ -83,6 +84,30 @@ are listed in the panel too:
 | `Esc` | quit |
 
 The panel shows the GPU time of each pass (ground, TAA resolve, UI) from timestamp queries, under *Advanced*.
+
+### Debug views
+
+Besides the final image, the *View* list shows the raw stored data, the height, the normals, the landmarks, the
+cell borders, and two views that explain the renderer itself:
+
+* **UV** colours each pixel by the texture coordinate it reads: red is u, green is v, with a faint 8×8 checker
+  for orientation. Where samples blend it shows the dominant one, and for Wang tiles the position in the atlas.
+  It is the quickest way to see what each method does to the texture:
+
+  ![](docs/images/uv_views.jpg)
+
+* **Wireframe** draws the ground's triangles over the dimmed image. There are two: the ground is one quad 8 km
+  across, and the only line in view is its diagonal. The stones, their relief, the parallax and the lighting are
+  all computed per pixel.
+
+  ![](docs/images/wireframe.jpg)
+
+**Textures in use** (`I`) can be shown alongside any view. It draws every texture the frame touches. The ground
+pass reads exactly one texture, shown as its rgb (decorrelated, Gaussianised colour) and its alpha (priority and
+height), plus the inverse LUT, a small buffer drawn here as curves. Everything else is a render target: the HDR
+scene colour, the depth buffer and the TAA history.
+
+![](docs/images/textures_in_use.jpg)
 
 ### Command line
 
